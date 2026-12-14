@@ -13,6 +13,7 @@ import SafeImage from '../components/SafeImage';
 import { uploadOriginalImage } from '../utils/imageCompressor';
 import { useAppData } from '../context/AppDataContext';
 import { getCanonicalModeDocId } from '../utils/modeUtils';
+import { safeApiRequest } from '../utils/apiClient';
 
 export type { GameMode };
 
@@ -110,26 +111,22 @@ export default function AdminModes({ onPageChange }: AdminModesProps) {
     try {
       const token = await auth.currentUser?.getIdToken();
       if (!token) return 0;
-      const res = await fetch('/api/admin/modes/revoke-hosts', {
+      const result = await safeApiRequest<{ revokedCount?: number }>('/api/admin/modes/revoke-hosts', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`,
-        },
-        body: JSON.stringify({
+        token,
+        body: {
           modeId: mode.id,
           modeDocId: getCanonicalModeDocId({ id: mode.id, docId: mode.docId, gameId: mode.gameId || selectedGameId }),
           gameId: mode.gameId || selectedGameId,
           modeTitle: mode.title,
           reason,
-        }),
+        },
       });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        console.warn('[AdminModes] Host revocation response warning:', data);
+      if (!result.ok) {
+        console.warn('[AdminModes] Host revocation response warning:', result.errorMessage);
         return 0;
       }
-      return Number(data.revokedCount || 0);
+      return Number(result.data?.revokedCount || 0);
     } catch (err) {
       console.error('[AdminModes] Failed to revoke hosts for mode:', err);
       return 0;

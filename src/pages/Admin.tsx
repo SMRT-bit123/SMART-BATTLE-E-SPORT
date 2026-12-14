@@ -16,6 +16,7 @@ import { formatMatchTime } from '../utils/dateUtils';
 import { filterActiveHomeModes, findDynamicMode, getCanonicalModeDocId, getGameModeTitle, matchBelongsToMode } from '../utils/modeUtils';
 import SafeImage from '../components/SafeImage';
 import { uploadOriginalImage } from '../utils/imageCompressor';
+import { safeApiRequest } from '../utils/apiClient';
 import AdminNotificationsTab from '../components/AdminNotificationsTab';
 
 import { 
@@ -186,6 +187,7 @@ export default function AdminPage({ onPageChange }: AdminPageProps) {
   const [isHostAssignModalOpen, setIsHostAssignModalOpen] = useState(false);
   const [assignModeDocId, setAssignModeDocId] = useState('');
   const [isHostActionLoading, setIsHostActionLoading] = useState(false);
+  const [hostAssignError, setHostAssignError] = useState<string | null>(null);
 
   // Dynamic Rules State for All Game Mode Sections
   const [gameRulesDocs, setGameRulesDocs] = useState<Record<string, { id: string; title: string; category?: string; section?: string; rules: string[]; updatedAt?: any }>>({});
@@ -596,45 +598,50 @@ export default function AdminPage({ onPageChange }: AdminPageProps) {
   }, [selectedUser?.id]);
 
   const handleAssignHostFromAdmin = async (targetUserId: string, modeDocId: string) => {
-    if (!targetUserId || !modeDocId) return;
+    if (!targetUserId || !modeDocId || isHostActionLoading) return;
     const chosenMode = activeHomeModes.find((m) => getCanonicalModeDocId(m) === modeDocId);
     if (!chosenMode) {
-      alert('Selected mode is no longer active on the Home Screen. Please select an active mode.');
+      setHostAssignError('Selected mode is no longer active on the Home Screen. Please select an active mode.');
       return;
     }
 
+    setHostAssignError(null);
     setIsHostActionLoading(true);
     try {
       const token = await auth.currentUser?.getIdToken();
-      const res = await fetch('/api/admin/assign-host', {
+      if (!token) {
+        setHostAssignError('Your admin session could not be verified. Please sign in again.');
+        return;
+      }
+
+      const result = await safeApiRequest('/api/admin/assign-host', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`
-        },
-        body: JSON.stringify({
+        token,
+        body: {
           hostUserId: targetUserId,
           modeId: chosenMode.id,
           modeDocId: getCanonicalModeDocId(chosenMode),
           modeTitle: chosenMode.title,
           gameId: chosenMode.gameId || 'freefire'
-        })
+        }
       });
-      const data = await res.json();
-      if (data.success) {
-        alert(data.message || `Player assigned as host for mode "${chosenMode.title}"!`);
+
+      if (result.ok && result.data?.success) {
+        setHostAssignError(null);
         setIsHostAssignModalOpen(false);
+        alert(result.data.message || `Player assigned as host for mode "${chosenMode.title}"!`);
       } else {
-        alert(data.error || 'Failed to assign host');
+        setHostAssignError(result.errorMessage || 'Failed to assign host. Please try again.');
       }
     } catch (err: any) {
-      alert(err.message || 'Network error');
+      setHostAssignError(err?.message || 'Unexpected error while assigning host.');
     } finally {
       setIsHostActionLoading(false);
     }
   };
 
   const handleRemoveHostFromAdmin = async (targetUserId: string, modeTitle?: string) => {
+    if (!targetUserId || isHostActionLoading) return;
     const confirmMsg = modeTitle 
       ? `Are you sure you want to revoke hosting permissions for mode "${modeTitle}" from this player?`
       : 'Are you sure you want to revoke host permissions for this player?';
@@ -642,28 +649,29 @@ export default function AdminPage({ onPageChange }: AdminPageProps) {
     setIsHostActionLoading(true);
     try {
       const token = await auth.currentUser?.getIdToken();
-      const res = await fetch('/api/admin/remove-host', {
+      if (!token) {
+        alert('Your admin session could not be verified. Please sign in again.');
+        return;
+      }
+      const result = await safeApiRequest('/api/admin/remove-host', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`
-        },
-        body: JSON.stringify({ hostUserId: targetUserId })
+        token,
+        body: { hostUserId: targetUserId }
       });
-      const data = await res.json();
-      if (data.success) {
-        alert('Host role revoked successfully.');
+      if (result.ok && result.data?.success) {
+        alert(result.data.message || 'Host role revoked successfully.');
       } else {
-        alert(data.error || 'Failed to revoke host');
+        alert(result.errorMessage || 'Failed to revoke host');
       }
     } catch (err: any) {
-      alert(err.message || 'Network error');
+      alert(err?.message || 'Network error');
     } finally {
       setIsHostActionLoading(false);
     }
   };
 
   const handleReviewHostResult = async (matchId: string, approved: boolean) => {
+    if (!matchId || isProcessing) return;
     let rejectionReason = '';
     if (!approved) {
       const reason = window.prompt("Enter rejection reason (the host will be notified to revise):", "Incorrect kill stats or positions");
@@ -678,22 +686,22 @@ export default function AdminPage({ onPageChange }: AdminPageProps) {
     setIsProcessing(true);
     try {
       const token = await auth.currentUser?.getIdToken();
-      const res = await fetch('/api/admin/review-result', {
+      if (!token) {
+        alert('Your admin session could not be verified. Please sign in again.');
+        return;
+      }
+      const result = await safeApiRequest('/api/admin/review-result', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`
-        },
-        body: JSON.stringify({ matchId, approved, rejectionReason })
+        token,
+        body: { matchId, approved, rejectionReason }
       });
-      const data = await res.json();
-      if (data.success) {
-        alert(data.message || (approved ? 'Results approved and wallets credited!' : 'Submission rejected.'));
+      if (result.ok && result.data?.success) {
+        alert(result.data.message || (approved ? 'Results approved and wallets credited!' : 'Submission rejected.'));
       } else {
-        alert(data.error || 'Review failed');
+        alert(result.errorMessage || 'Review failed');
       }
     } catch (err: any) {
-      alert(err.message || 'Network error');
+      alert(err?.message || 'Network error');
     } finally {
       setIsProcessing(false);
     }
@@ -1680,6 +1688,7 @@ export default function AdminPage({ onPageChange }: AdminPageProps) {
                                   return;
                                 }
                                 setSelectedUser(u);
+                                setHostAssignError(null);
                                 setAssignModeDocId(getCanonicalModeDocId(activeHomeModes[0]));
                                 setIsHostAssignModalOpen(true);
                               }}
@@ -3170,6 +3179,7 @@ export default function AdminPage({ onPageChange }: AdminPageProps) {
                             alert('No active game modes found on the Home Screen. Please add or activate a mode first.');
                             return;
                           }
+                          setHostAssignError(null);
                           setAssignModeDocId(getCanonicalModeDocId(activeHomeModes[0]));
                           setIsHostAssignModalOpen(true);
                         }}
@@ -3269,7 +3279,10 @@ export default function AdminPage({ onPageChange }: AdminPageProps) {
                   ) : (
                     <select
                       value={assignModeDocId}
-                      onChange={(e) => setAssignModeDocId(e.target.value)}
+                      onChange={(e) => {
+                        setAssignModeDocId(e.target.value);
+                        setHostAssignError(null);
+                      }}
                       className="w-full bg-black border border-neutral-800 rounded-xl px-3.5 py-3 text-xs text-white outline-none focus:border-emerald-500 font-bold"
                     >
                       {activeHomeModes.map((mode) => {
@@ -3314,6 +3327,13 @@ export default function AdminPage({ onPageChange }: AdminPageProps) {
                   );
                 })()}
 
+                {hostAssignError && (
+                  <div className="p-3 bg-red-500/10 border border-red-500/30 rounded-xl flex items-start gap-2 text-[11px] text-red-300">
+                    <AlertCircle size={14} className="shrink-0 mt-0.5 text-red-400" />
+                    <span className="leading-snug">{hostAssignError}</span>
+                  </div>
+                )}
+
                 <div className="p-3 bg-neutral-950/80 rounded-xl border border-white/5 text-[9px] text-neutral-400 space-y-1">
                   <p className="font-bold text-emerald-400 flex items-center gap-1.5">
                     <CheckCircle2 size={12} /> Mode-Wide Authorization
@@ -3327,7 +3347,10 @@ export default function AdminPage({ onPageChange }: AdminPageProps) {
               <div className="flex gap-3">
                 <button
                   type="button"
-                  onClick={() => setIsHostAssignModalOpen(false)}
+                  onClick={() => {
+                    setHostAssignError(null);
+                    setIsHostAssignModalOpen(false);
+                  }}
                   disabled={isHostActionLoading}
                   className="flex-1 py-3 bg-neutral-800 hover:bg-neutral-700 text-neutral-300 rounded-xl text-xs font-black uppercase tracking-wider transition-all"
                 >

@@ -38,6 +38,7 @@ import {
   Clock
 } from 'lucide-react';
 import { findDynamicMode, getCanonicalModeDocId, getGameModeTitle, matchBelongsToMode } from '../utils/modeUtils';
+import { safeApiRequest } from '../utils/apiClient';
 import { useAppData } from '../context/AppDataContext';
 
 interface AdminUserDetailProps {
@@ -197,42 +198,46 @@ export default function AdminUserDetail({ onPageChange }: AdminUserDetailProps) 
 
     try {
       const token = await auth.currentUser?.getIdToken();
-      const res = await fetch('/api/admin/assign-host', {
+      if (!token) {
+        setHostFeedback({
+          type: 'error',
+          message: 'Your admin session could not be verified. Please sign in again.'
+        });
+        return;
+      }
+
+      const result = await safeApiRequest('/api/admin/assign-host', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`
-        },
-        body: JSON.stringify({
+        token,
+        body: {
           hostUserId: userId,
           modeId,
           modeDocId,
           modeTitle,
           gameId: chosenMode.gameId || 'freefire'
-        })
+        }
       });
 
-      const data = await res.json();
-      if (data.success) {
+      if (result.ok && result.data?.success) {
         setHostFeedback({
           type: 'success',
-          message: data.message || `Player successfully designated as official Host for ${modeTitle}!`
+          message: result.data.message || `Player successfully designated as official Host for ${modeTitle}!`
         });
         setIsAssignModalOpen(false);
+        setTimeout(() => setHostFeedback(null), 5000);
       } else {
         setHostFeedback({
           type: 'error',
-          message: data.error || 'Failed to assign host'
+          message: result.errorMessage || 'Failed to assign host'
         });
       }
     } catch (err: any) {
       setHostFeedback({
         type: 'error',
-        message: err.message || 'Network error while assigning host'
+        message: err?.message || 'Network error while assigning host'
       });
     } finally {
       setIsHostActionLoading(false);
-      setTimeout(() => setHostFeedback(null), 5000);
     }
   };
 
@@ -245,38 +250,42 @@ export default function AdminUserDetail({ onPageChange }: AdminUserDetailProps) 
 
     try {
       const token = await auth.currentUser?.getIdToken();
-      const res = await fetch('/api/admin/remove-host', {
+      if (!token) {
+        setHostFeedback({
+          type: 'error',
+          message: 'Your admin session could not be verified. Please sign in again.'
+        });
+        return;
+      }
+
+      const result = await safeApiRequest('/api/admin/remove-host', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`
-        },
-        body: JSON.stringify({
+        token,
+        body: {
           hostUserId: userId
-        })
+        }
       });
 
-      const data = await res.json();
-      if (data.success) {
+      if (result.ok && result.data?.success) {
         setHostFeedback({
           type: 'success',
-          message: 'Host privileges have been revoked.'
+          message: result.data.message || 'Host privileges have been revoked.'
         });
         setIsRemoveConfirmOpen(false);
+        setTimeout(() => setHostFeedback(null), 5000);
       } else {
         setHostFeedback({
           type: 'error',
-          message: data.error || 'Failed to remove host'
+          message: result.errorMessage || 'Failed to remove host'
         });
       }
     } catch (err: any) {
       setHostFeedback({
         type: 'error',
-        message: err.message || 'Network error while removing host'
+        message: err?.message || 'Network error while removing host'
       });
     } finally {
       setIsHostActionLoading(false);
-      setTimeout(() => setHostFeedback(null), 5000);
     }
   };
 
@@ -761,12 +770,21 @@ export default function AdminUserDetail({ onPageChange }: AdminUserDetailProps) 
                     </div>
                   );
                 })()}
+                {hostFeedback?.type === 'error' && (
+                  <div className="p-3 bg-red-500/10 border border-red-500/30 rounded-xl flex items-start gap-2 text-xs text-red-300">
+                    <AlertCircle size={15} className="shrink-0 mt-0.5 text-red-400" />
+                    <span className="leading-snug">{hostFeedback.message}</span>
+                  </div>
+                )}
               </div>
 
               <div className="flex gap-3">
                 <button
                   type="button"
-                  onClick={() => setIsAssignModalOpen(false)}
+                  onClick={() => {
+                    setHostFeedback(null);
+                    setIsAssignModalOpen(false);
+                  }}
                   disabled={isHostActionLoading}
                   className="flex-1 py-3.5 bg-neutral-800 hover:bg-neutral-700 text-neutral-300 text-xs font-black uppercase tracking-wider rounded-2xl transition-colors"
                 >

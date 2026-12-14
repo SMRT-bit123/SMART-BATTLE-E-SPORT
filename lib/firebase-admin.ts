@@ -1,17 +1,17 @@
 import { getApps, initializeApp, getApp, cert } from "firebase-admin/app";
 import { getFirestore, FieldValue } from "firebase-admin/firestore";
+import { getAuth } from "firebase-admin/auth";
 import fs from "fs";
 import path from "path";
 
-// Embedded default fallback config for serverless environments
+// Fallback config synced with firebase-applet-config.json for serverless environments
 const DEFAULT_FIREBASE_CONFIG = {
-  projectId: "khel-galli-49b03",
-  appId: "1:975078214004:web:7eb2b340d559ed4ae34421",
-  apiKey: "AIzaSyCaMCsb7uh_O4JIhxp5ElxVRXf9KXYbQb8",
-  authDomain: "khel-galli-49b03.firebaseapp.com",
+  projectId: "phrasal-thunder-56tvw",
+  appId: "1:524049268725:web:22035115697b750eb5eabc",
+  authDomain: "phrasal-thunder-56tvw.firebaseapp.com",
   firestoreDatabaseId: "ai-studio-77efbb54-a595-4a00-a189-15e356a65ecc",
-  storageBucket: "khel-galli-49b03.firebasestorage.app",
-  messagingSenderId: "975078214004"
+  storageBucket: "phrasal-thunder-56tvw.firebasestorage.app",
+  messagingSenderId: "524049268725"
 };
 
 export function getFirebaseAdmin() {
@@ -23,47 +23,42 @@ export function getFirebaseAdmin() {
       const fileData = JSON.parse(fs.readFileSync(configPath, "utf8"));
       firebaseConfig = { ...firebaseConfig, ...fileData };
     }
-  } catch (e) {
+  } catch {
     // Ignore file read error in serverless environments
   }
 
   const serviceAccountKey = process.env.FIREBASE_SERVICE_ACCOUNT_KEY;
-  const projectId = 
-    process.env.GOOGLE_CLOUD_PROJECT || 
-    process.env.FIREBASE_PROJECT_ID || 
-    firebaseConfig.projectId || 
-    "khel-galli-49b03";
+  const projectId =
+    firebaseConfig.projectId ||
+    process.env.FIREBASE_PROJECT_ID ||
+    process.env.GOOGLE_CLOUD_PROJECT ||
+    "phrasal-thunder-56tvw";
 
-  const databaseId = 
-    process.env.FIRESTORE_DATABASE_ID || 
-    firebaseConfig.firestoreDatabaseId || 
+  const databaseId =
+    firebaseConfig.firestoreDatabaseId ||
+    process.env.FIRESTORE_DATABASE_ID ||
     "ai-studio-77efbb54-a595-4a00-a189-15e356a65ecc";
 
-  // Initialize App
   let app: any;
   if (getApps().length === 0) {
     try {
       if (serviceAccountKey) {
-        console.log("[Firebase Admin] Initializing with Service Account Key");
-        let parsedKey = serviceAccountKey;
+        let parsedKey: any = serviceAccountKey;
         if (typeof serviceAccountKey === "string" && (serviceAccountKey.startsWith("{") || serviceAccountKey.startsWith("["))) {
           parsedKey = JSON.parse(serviceAccountKey);
         }
         app = initializeApp({
           credential: cert(parsedKey),
-          projectId: projectId
+          projectId
         });
       } else {
-        console.log(`[Firebase Admin] Initializing with Project ID: ${projectId}`);
-        app = initializeApp({
-          projectId: projectId
-        });
+        app = initializeApp({ projectId });
       }
     } catch (error: any) {
-      console.warn("[Firebase Admin] Init warning, falling back to Project ID only:", error.message);
+      console.warn("[Firebase Admin] Init warning, falling back to Project ID only:", error?.message);
       try {
-        app = initializeApp({ projectId: projectId });
-      } catch (e2: any) {
+        app = initializeApp({ projectId });
+      } catch {
         app = getApps()[0] || null;
       }
     }
@@ -71,19 +66,25 @@ export function getFirebaseAdmin() {
     app = getApp();
   }
 
-  // Initialize Firestore
-  let db: any;
+  let db: any = null;
   try {
     db = getFirestore(app, databaseId);
-  } catch (err) {
+  } catch {
     try {
       db = getFirestore(app);
-    } catch (e3) {
-      console.error("[Firebase Admin] Firestore init failed:", e3);
+    } catch (e3: any) {
+      console.error("[Firebase Admin] Firestore init failed:", e3?.message);
     }
   }
-  
-  return { app, db, databaseId, FieldValue };
+
+  let auth: any = null;
+  try {
+    auth = getAuth(app);
+  } catch (e4: any) {
+    console.error("[Firebase Admin] Auth init failed:", e4?.message);
+  }
+
+  return { app, db, auth, projectId, databaseId, FieldValue };
 }
 
 export default getFirebaseAdmin;

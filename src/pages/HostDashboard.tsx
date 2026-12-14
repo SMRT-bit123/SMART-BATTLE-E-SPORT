@@ -23,6 +23,7 @@ import {
 import { Page, User, Tournament, HostAssignment, MatchResultSubmission, MatchParticipantResult } from '../types';
 import { auth, db } from '../lib/firebase';
 import { doc, onSnapshot } from 'firebase/firestore';
+import { safeApiRequest } from '../utils/apiClient';
 
 interface HostDashboardProps {
   user: User;
@@ -91,15 +92,15 @@ export default function HostDashboard({ user, onPageChange }: HostDashboardProps
         return;
       }
 
-      const res = await fetch('/api/host/assignment', {
-        headers: { 'Authorization': `Bearer ${token}` }
+      const result = await safeApiRequest('/api/host/assignment', {
+        method: 'GET',
+        token,
       });
-      const data = await res.json();
 
-      if (data.success && data.hasActiveAssignment && data.assignment) {
+      if (result.ok && result.data?.success && result.data.hasActiveAssignment && result.data.assignment) {
         setRevokedNotice(null);
-        setAssignment(data.assignment);
-        const matches: Tournament[] = data.matches || (data.match ? [data.match] : []);
+        setAssignment(result.data.assignment);
+        const matches: Tournament[] = result.data.matches || (result.data.match ? [result.data.match] : []);
         setModeMatches(matches);
 
         // Keep currently selected match if still valid, otherwise select first match
@@ -113,7 +114,7 @@ export default function HostDashboard({ user, onPageChange }: HostDashboardProps
         setAssignment(null);
         setModeMatches([]);
         setMatchData(null);
-        setRevokedNotice(data.revokedMessage || data.message || null);
+        setRevokedNotice(result.data?.revokedMessage || result.data?.message || result.errorMessage || null);
       }
     } catch (err) {
       console.error('[Host Dashboard] fetch error:', err);
@@ -156,7 +157,7 @@ export default function HostDashboard({ user, onPageChange }: HostDashboardProps
   // Update Room Details Handler
   const handleSaveRoom = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!matchData?.id) return;
+    if (!matchData?.id || isUpdatingRoom) return;
 
     setIsUpdatingRoom(true);
     setRoomSuccessMsg(null);
@@ -164,32 +165,33 @@ export default function HostDashboard({ user, onPageChange }: HostDashboardProps
 
     try {
       const token = await auth.currentUser?.getIdToken();
-      const res = await fetch('/api/host/update-room', {
+      if (!token) {
+        setRoomErrorMsg('Session expired. Please sign in again.');
+        return;
+      }
+
+      const result = await safeApiRequest('/api/host/update-room', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`
-        },
-        body: JSON.stringify({
+        token,
+        body: {
           matchId: matchData.id,
           roomId,
           roomPassword,
           roomReleaseTime
-        })
+        }
       });
 
-      const data = await res.json();
-      if (data.success) {
-        setRoomSuccessMsg('Room details successfully saved and published for players!');
+      if (result.ok && result.data?.success) {
+        setRoomSuccessMsg(result.data.message || 'Room details successfully saved and published for players!');
         setTimeout(() => setRoomSuccessMsg(null), 4000);
       } else {
-        setRoomErrorMsg(data.error || 'Failed to update room details');
-        if (res.status === 403) {
+        setRoomErrorMsg(result.errorMessage || 'Failed to update room details');
+        if (result.status === 403) {
           fetchHostAssignment();
         }
       }
     } catch (err: any) {
-      setRoomErrorMsg(err.message || 'Network error updating room credentials');
+      setRoomErrorMsg(err?.message || 'Network error updating room credentials');
     } finally {
       setIsUpdatingRoom(false);
     }
@@ -198,34 +200,39 @@ export default function HostDashboard({ user, onPageChange }: HostDashboardProps
   // Proof screenshot upload
   const handleScreenshotUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file) return;
+    if (!file || isUploadingImage) return;
 
     setIsUploadingImage(true);
     try {
       const reader = new FileReader();
       reader.onloadend = async () => {
-        const base64 = reader.result as string;
-        const res = await fetch('/api/upload-image', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            imageBase64: base64,
-            filename: file.name
-          })
-        });
-        const d = await res.json();
-        if (d.url) {
-          setProofImage(d.url);
-        } else {
-          alert('Failed to upload image screenshot');
+        try {
+          const base64 = reader.result as string;
+          const result = await safeApiRequest<{ url?: string }>('/api/upload-image', {
+            method: 'POST',
+            body: {
+              imageBase64: base64,
+              filename: file.name
+            }
+          });
+          if (result.ok && result.data?.url) {
+            setProofImage(result.data.url);
+          } else {
+            setResultErrorMsg(result.errorMessage || 'Failed to upload image screenshot');
+          }
+        } finally {
+          setIsUploadingImage(false);
         }
+      };
+      reader.onerror = () => {
         setIsUploadingImage(false);
+        setResultErrorMsg('Could not read the selected image file.');
       };
       reader.readAsDataURL(file);
     } catch (err) {
       console.error(err);
       setIsUploadingImage(false);
-      alert('Upload error');
+      setResultErrorMsg('Upload error');
     }
   };
 
@@ -257,7 +264,7 @@ export default function HostDashboard({ user, onPageChange }: HostDashboardProps
 
   // Submit Match Results Handler
   const handleSubmitResults = async () => {
-    if (!matchData?.id) return;
+    if (!matchData?.id || isSubmittingResult) return;
 
     setIsSubmittingResult(true);
     setResultErrorMsg(null);
@@ -265,32 +272,33 @@ export default function HostDashboard({ user, onPageChange }: HostDashboardProps
 
     try {
       const token = await auth.currentUser?.getIdToken();
-      const res = await fetch('/api/host/submit-result', {
+      if (!token) {
+        setResultErrorMsg('Session expired. Please sign in again.');
+        return;
+      }
+
+      const result = await safeApiRequest('/api/host/submit-result', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`
-        },
-        body: JSON.stringify({
+        token,
+        body: {
           matchId: matchData.id,
           results: participantResults,
           proofScreenshotUrl: proofImage
-        })
+        }
       });
 
-      const data = await res.json();
-      if (data.success) {
-        setResultSuccessMsg('Match results submitted for administrator review! Once approved by an Admin, prizes will be credited to winning players.');
+      if (result.ok && result.data?.success) {
+        setResultSuccessMsg(result.data.message || 'Match results submitted for administrator review! Once approved by an Admin, prizes will be credited to winning players.');
         setShowSubmitConfirm(false);
       } else {
-        setResultErrorMsg(data.error || 'Failed to submit match results');
-        if (res.status === 403) {
+        setResultErrorMsg(result.errorMessage || 'Failed to submit match results');
+        if (result.status === 403) {
           setShowSubmitConfirm(false);
           fetchHostAssignment();
         }
       }
     } catch (err: any) {
-      setResultErrorMsg(err.message || 'Error submitting results');
+      setResultErrorMsg(err?.message || 'Error submitting results');
     } finally {
       setIsSubmittingResult(false);
     }
