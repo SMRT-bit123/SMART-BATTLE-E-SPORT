@@ -10,10 +10,10 @@ import {
   Filter, ChevronUp, ChevronDown, Send, Bell, Award, History,
   UserMinus, ChevronRight, Phone
 } from 'lucide-react';
-import { Page, User, Tournament, Banner, PaymentGateway, HostAssignment, MatchResultSubmission } from '../types';
+import { Page, User, Tournament, Banner, PaymentGateway, HostAssignment, GameMode } from '../types';
 import { db, auth, storage, handleFirestoreError, OperationType } from '../lib/firebase';
 import { formatMatchTime } from '../utils/dateUtils';
-import { getAllAvailableGameModes, getGameModeTitle, matchBelongsToMode, normalizeModeId } from '../utils/modeUtils';
+import { filterActiveHomeModes, findDynamicMode, getCanonicalModeDocId, getGameModeTitle, matchBelongsToMode } from '../utils/modeUtils';
 import SafeImage from '../components/SafeImage';
 import { uploadOriginalImage } from '../utils/imageCompressor';
 import AdminNotificationsTab from '../components/AdminNotificationsTab';
@@ -184,13 +184,13 @@ export default function AdminPage({ onPageChange }: AdminPageProps) {
   const [hostsMap, setHostsMap] = useState<Record<string, HostAssignment>>({});
   const [selectedUserHost, setSelectedUserHost] = useState<HostAssignment | null>(null);
   const [isHostAssignModalOpen, setIsHostAssignModalOpen] = useState(false);
-  const [assignModeId, setAssignModeId] = useState('br_solo');
-  const [assignModeTitle, setAssignModeTitle] = useState('BR SOLO');
+  const [assignModeDocId, setAssignModeDocId] = useState('');
   const [isHostActionLoading, setIsHostActionLoading] = useState(false);
 
   // Dynamic Rules State for All Game Mode Sections
   const [gameRulesDocs, setGameRulesDocs] = useState<Record<string, { id: string; title: string; category?: string; section?: string; rules: string[]; updatedAt?: any }>>({});
-  const [gameModesList, setGameModesList] = useState<any[]>([]);
+  const [gameModesList, setGameModesList] = useState<GameMode[]>([]);
+  const activeHomeModes = React.useMemo(() => filterActiveHomeModes(gameModesList), [gameModesList]);
   const [activeRuleTab, setActiveRuleTab] = useState<string>('battle_royale');
   const [activeSectionTitle, setActiveSectionTitle] = useState<string>('Battle Royale');
   const [activeSectionCategory, setActiveSectionCategory] = useState<string>('Battle Royale');
@@ -344,7 +344,21 @@ export default function AdminPage({ onPageChange }: AdminPageProps) {
     }, (err) => handleFirestoreError(err, OperationType.LIST, 'gameRules'));
 
     const unsubModes = onSnapshot(collection(db, 'gameModes'), (snapshot) => {
-      setGameModesList(snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })));
+      setGameModesList(snapshot.docs.map(docSnap => {
+        const data = docSnap.data();
+        return {
+          ...data,
+          docId: docSnap.id,
+          id: data.id || docSnap.id,
+          gameId: data.gameId || 'freefire',
+          title: data.title || data.id || docSnap.id,
+          subtitle: data.subtitle || data.category || 'Arena',
+          category: data.category || data.subtitle || 'Arena',
+          image: data.image || '',
+          order: typeof data.order === 'number' ? data.order : 999,
+          isActive: data.isActive !== false,
+        } as GameMode;
+      }));
     }, (err) => handleFirestoreError(err, OperationType.LIST, 'gameModes'));
 
     const unsubSettings = onSnapshot(doc(db, 'appSettings', 'referral_support'), (snapshot) => {
@@ -581,8 +595,14 @@ export default function AdminPage({ onPageChange }: AdminPageProps) {
     return () => unsub();
   }, [selectedUser?.id]);
 
-  const handleAssignHostFromAdmin = async (targetUserId: string, modeId: string, modeTitle: string) => {
-    if (!targetUserId || !modeId) return;
+  const handleAssignHostFromAdmin = async (targetUserId: string, modeDocId: string) => {
+    if (!targetUserId || !modeDocId) return;
+    const chosenMode = activeHomeModes.find((m) => getCanonicalModeDocId(m) === modeDocId);
+    if (!chosenMode) {
+      alert('Selected mode is no longer active on the Home Screen. Please select an active mode.');
+      return;
+    }
+
     setIsHostActionLoading(true);
     try {
       const token = await auth.currentUser?.getIdToken();
@@ -592,11 +612,17 @@ export default function AdminPage({ onPageChange }: AdminPageProps) {
           'Content-Type': 'application/json',
           'Authorization': `Bearer ${token}`
         },
-        body: JSON.stringify({ hostUserId: targetUserId, modeId, modeTitle })
+        body: JSON.stringify({
+          hostUserId: targetUserId,
+          modeId: chosenMode.id,
+          modeDocId: getCanonicalModeDocId(chosenMode),
+          modeTitle: chosenMode.title,
+          gameId: chosenMode.gameId || 'freefire'
+        })
       });
       const data = await res.json();
       if (data.success) {
-        alert(data.message || `Player assigned as host for mode "${modeTitle}"!`);
+        alert(data.message || `Player assigned as host for mode "${chosenMode.title}"!`);
         setIsHostAssignModalOpen(false);
       } else {
         alert(data.error || 'Failed to assign host');
@@ -1494,8 +1520,17 @@ export default function AdminPage({ onPageChange }: AdminPageProps) {
                       (u.isHost && (u.hostModeId || u.hostMatchId))
                     );
                     const assignedModeId = hostAssignment?.modeId || u.hostModeId;
-                    const assignedModeTitle = hostAssignment?.modeTitle || u.hostModeTitle || getGameModeTitle(assignedModeId);
-                    const modeEligibleMatches = matches.filter(m => matchBelongsToMode(m, assignedModeId, assignedModeTitle));
+                    const assignedModeDocId = hostAssignment?.modeDocId || u.hostModeDocId;
+                    const liveMode = findDynamicMode(gameModesList, assignedModeId, assignedModeDocId);
+                    const assignedModeTitle = getGameModeTitle(
+                      assignedModeId,
+                      gameModesList,
+                      hostAssignment?.modeTitle || u.hostModeTitle
+                    );
+                    const modeEligibleMatches = matches.filter(m =>
+                      m.status !== 'completed' &&
+                      matchBelongsToMode(m, assignedModeId, assignedModeTitle, liveMode?.category)
+                    );
                     const totalWallet = (u.wallet?.deposit || 0) + (u.wallet?.winnings || 0) + (u.wallet?.bonus || 0);
 
                     return (
@@ -1640,12 +1675,12 @@ export default function AdminPage({ onPageChange }: AdminPageProps) {
                                   alert('Cannot make a banned player a host. Please unban player first.');
                                   return;
                                 }
-                                setSelectedUser(u);
-                                const availableModes = getAllAvailableGameModes();
-                                if (availableModes.length > 0) {
-                                  setAssignModeId(availableModes[0].id);
-                                  setAssignModeTitle(availableModes[0].title);
+                                if (activeHomeModes.length === 0) {
+                                  alert('No active game modes found on the Home Screen. Please add or activate a mode in Game Modes first.');
+                                  return;
                                 }
+                                setSelectedUser(u);
+                                setAssignModeDocId(getCanonicalModeDocId(activeHomeModes[0]));
                                 setIsHostAssignModalOpen(true);
                               }}
                               disabled={u.isBanned || isHostActionLoading}
@@ -3111,12 +3146,17 @@ export default function AdminPage({ onPageChange }: AdminPageProps) {
                     <div>
                       <h4 className="text-xs font-black italic mb-0.5">Game Mode Host Status</h4>
                       <p className="text-[8px] font-black uppercase tracking-widest text-neutral-500">
-                        {selectedUserHost ? `Active Host • Mode: ${selectedUserHost.modeTitle || selectedUserHost.modeId}` : 'No Mode Assigned'}
+                        {selectedUserHost
+                          ? `Active Host • Mode: ${getGameModeTitle(selectedUserHost.modeId, gameModesList, selectedUserHost.modeTitle)}`
+                          : 'No Mode Assigned'}
                       </p>
                     </div>
                     {selectedUserHost ? (
                       <button 
-                        onClick={() => handleRemoveHostFromAdmin(selectedUser.id!, selectedUserHost.modeTitle || selectedUserHost.modeId)}
+                        onClick={() => handleRemoveHostFromAdmin(
+                          selectedUser.id!,
+                          getGameModeTitle(selectedUserHost.modeId, gameModesList, selectedUserHost.modeTitle)
+                        )}
                         disabled={isHostActionLoading}
                         className="px-5 py-2.5 rounded-xl text-[10px] font-black uppercase tracking-widest flex items-center gap-1.5 border bg-red-500/10 border-red-500 text-red-500 hover:bg-red-500/20 transition-all active:scale-95 disabled:opacity-50"
                       >
@@ -3126,11 +3166,11 @@ export default function AdminPage({ onPageChange }: AdminPageProps) {
                     ) : (
                       <button 
                         onClick={() => {
-                          const availableModes = getAllAvailableGameModes();
-                          if (availableModes.length > 0) {
-                            setAssignModeId(availableModes[0].id);
-                            setAssignModeTitle(availableModes[0].title);
+                          if (activeHomeModes.length === 0) {
+                            alert('No active game modes found on the Home Screen. Please add or activate a mode first.');
+                            return;
                           }
+                          setAssignModeDocId(getCanonicalModeDocId(activeHomeModes[0]));
                           setIsHostAssignModalOpen(true);
                         }}
                         disabled={selectedUser.isBanned || isHostActionLoading}
@@ -3213,51 +3253,58 @@ export default function AdminPage({ onPageChange }: AdminPageProps) {
 
               <h3 className="text-lg font-black italic text-center mb-1">Assign Game Mode Host</h3>
               <p className="text-xs text-neutral-400 text-center mb-6">
-                Assign <span className="text-emerald-400 font-bold">{selectedUser.username}</span> to host a specific game mode.
+                Assign <span className="text-emerald-400 font-bold">{selectedUser.username}</span>{' '}
+                <span className="font-mono text-[10px] text-neutral-500">({selectedUser.id})</span> to host an active Home Screen game mode.
               </p>
 
               <div className="space-y-4 mb-6">
                 <div>
                   <label className="block text-[9px] font-black uppercase tracking-wider text-neutral-400 mb-2">
-                    Select Game Mode *
+                    Select Active Home Screen Mode *
                   </label>
-                  <select
-                    value={assignModeId}
-                    onChange={(e) => {
-                      const selId = e.target.value;
-                      setAssignModeId(selId);
-                      const allModes = getAllAvailableGameModes();
-                      const found = allModes.find(m => m.id === selId);
-                      setAssignModeTitle(found?.title || getGameModeTitle(selId));
-                    }}
-                    className="w-full bg-black border border-neutral-800 rounded-xl px-3.5 py-3 text-xs text-white outline-none focus:border-emerald-500 font-bold"
-                  >
-                    {getAllAvailableGameModes().map((mode) => (
-                      <option key={mode.id} value={mode.id}>
-                        {mode.title} — {mode.category || mode.subtitle}
-                      </option>
-                    ))}
-                  </select>
+                  {activeHomeModes.length === 0 ? (
+                    <div className="p-3.5 bg-red-500/10 border border-red-500/20 rounded-xl text-[11px] text-red-300">
+                      No active game modes are currently available on the Home Screen.
+                    </div>
+                  ) : (
+                    <select
+                      value={assignModeDocId}
+                      onChange={(e) => setAssignModeDocId(e.target.value)}
+                      className="w-full bg-black border border-neutral-800 rounded-xl px-3.5 py-3 text-xs text-white outline-none focus:border-emerald-500 font-bold"
+                    >
+                      {activeHomeModes.map((mode) => {
+                        const docId = getCanonicalModeDocId(mode);
+                        return (
+                          <option key={docId} value={docId}>
+                            {mode.title} — {mode.category || mode.subtitle}
+                          </option>
+                        );
+                      })}
+                    </select>
+                  )}
                 </div>
 
                 {/* Selected Mode Details Preview */}
                 {(() => {
-                  const allModes = getAllAvailableGameModes();
-                  const selMode = allModes.find(m => m.id === assignModeId);
-                  const matchingCount = matches.filter(m => matchBelongsToMode(m, assignModeId, assignModeTitle)).length;
+                  const selMode = findDynamicMode(activeHomeModes, undefined, assignModeDocId);
+                  if (!selMode) return null;
+                  const matchingCount = matches.filter(m =>
+                    m.status !== 'completed' &&
+                    matchBelongsToMode(m, selMode.id, selMode.title, selMode.category)
+                  ).length;
                   return (
                     <div className="p-3.5 bg-black rounded-xl border border-neutral-800/80 text-[10px] space-y-2">
                       <div className="flex justify-between items-center text-neutral-400">
                         <span>Selected Mode:</span>
-                        <span className="font-bold text-white uppercase">{assignModeTitle}</span>
+                        <span className="font-bold text-white uppercase">{selMode.title}</span>
                       </div>
                       <div className="flex justify-between items-center text-neutral-400">
                         <span>Category / Subtitle:</span>
-                        <span className="font-bold text-purple-400">{selMode?.category || selMode?.subtitle || 'Esports'}</span>
+                        <span className="font-bold text-purple-400">{selMode.category || selMode.subtitle || 'Esports'}</span>
                       </div>
                       <div className="flex justify-between items-center text-neutral-400">
                         <span>Canonical Mode ID:</span>
-                        <span className="font-mono text-emerald-400 font-bold">{assignModeId}</span>
+                        <span className="font-mono text-emerald-400 font-bold">{selMode.id}</span>
                       </div>
                       <div className="flex justify-between items-center text-neutral-400">
                         <span>Current Active Matches:</span>
@@ -3272,7 +3319,7 @@ export default function AdminPage({ onPageChange }: AdminPageProps) {
                     <CheckCircle2 size={12} /> Mode-Wide Authorization
                   </p>
                   <p className="text-neutral-500 leading-relaxed">
-                    The host will be authorized to manage Room Credentials and submit verified scorecards for all current and future eligible matches in this mode. You do not need to assign matches individually.
+                    The host will be authorized to manage Room Credentials and submit verified scorecards for all current and future eligible matches in this active mode. Does not publish or alter Home Screen Live Matches.
                   </p>
                 </div>
               </div>
@@ -3288,8 +3335,8 @@ export default function AdminPage({ onPageChange }: AdminPageProps) {
                 </button>
                 <button
                   type="button"
-                  onClick={() => handleAssignHostFromAdmin(selectedUser.id!, assignModeId, assignModeTitle)}
-                  disabled={!assignModeId || isHostActionLoading}
+                  onClick={() => handleAssignHostFromAdmin(selectedUser.id!, assignModeDocId)}
+                  disabled={!assignModeDocId || activeHomeModes.length === 0 || isHostActionLoading}
                   className="flex-1 py-3 bg-emerald-500 hover:bg-emerald-400 text-black rounded-xl text-xs font-black uppercase tracking-wider flex items-center justify-center gap-2 disabled:opacity-50 transition-all active:scale-95 font-bold shadow-lg shadow-emerald-500/20"
                 >
                   {isHostActionLoading ? (

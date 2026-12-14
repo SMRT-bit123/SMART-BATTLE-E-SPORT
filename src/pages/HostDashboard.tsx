@@ -32,6 +32,7 @@ interface HostDashboardProps {
 export default function HostDashboard({ user, onPageChange }: HostDashboardProps) {
   const [loading, setLoading] = useState(true);
   const [assignment, setAssignment] = useState<HostAssignment | null>(null);
+  const [revokedNotice, setRevokedNotice] = useState<string | null>(null);
   const [modeMatches, setModeMatches] = useState<Tournament[]>([]);
   const [selectedMatchId, setSelectedMatchId] = useState<string | null>(null);
   const [matchData, setMatchData] = useState<Tournament | null>(null);
@@ -96,6 +97,7 @@ export default function HostDashboard({ user, onPageChange }: HostDashboardProps
       const data = await res.json();
 
       if (data.success && data.hasActiveAssignment && data.assignment) {
+        setRevokedNotice(null);
         setAssignment(data.assignment);
         const matches: Tournament[] = data.matches || (data.match ? [data.match] : []);
         setModeMatches(matches);
@@ -111,6 +113,7 @@ export default function HostDashboard({ user, onPageChange }: HostDashboardProps
         setAssignment(null);
         setModeMatches([]);
         setMatchData(null);
+        setRevokedNotice(data.revokedMessage || data.message || null);
       }
     } catch (err) {
       console.error('[Host Dashboard] fetch error:', err);
@@ -121,7 +124,7 @@ export default function HostDashboard({ user, onPageChange }: HostDashboardProps
 
   useEffect(() => {
     fetchHostAssignment();
-  }, [user]);
+  }, [user?.id, user?.isHost, user?.hostModeId]);
 
   // Listen to match real-time updates for the selected match
   useEffect(() => {
@@ -181,6 +184,9 @@ export default function HostDashboard({ user, onPageChange }: HostDashboardProps
         setTimeout(() => setRoomSuccessMsg(null), 4000);
       } else {
         setRoomErrorMsg(data.error || 'Failed to update room details');
+        if (res.status === 403) {
+          fetchHostAssignment();
+        }
       }
     } catch (err: any) {
       setRoomErrorMsg(err.message || 'Network error updating room credentials');
@@ -278,6 +284,10 @@ export default function HostDashboard({ user, onPageChange }: HostDashboardProps
         setShowSubmitConfirm(false);
       } else {
         setResultErrorMsg(data.error || 'Failed to submit match results');
+        if (res.status === 403) {
+          setShowSubmitConfirm(false);
+          fetchHostAssignment();
+        }
       }
     } catch (err: any) {
       setResultErrorMsg(err.message || 'Error submitting results');
@@ -304,7 +314,7 @@ export default function HostDashboard({ user, onPageChange }: HostDashboardProps
         </div>
         <h1 className="text-2xl font-black italic tracking-wide mb-2">No Active Host Assignment</h1>
         <p className="text-sm text-neutral-400 max-w-sm mb-6 leading-relaxed">
-          You are not currently designated as an active host. SMART BATTLE administrators assign hosts to specific Game Modes (e.g. CS Headshot, BR Solo, etc.).
+          {revokedNotice || 'You are not currently designated as an active host. SMART BATTLE administrators assign hosts to active Game Modes on the Home Screen.'}
         </p>
         <button
           onClick={() => onPageChange(Page.HOME)}

@@ -84,41 +84,19 @@ try {
   console.warn("[Firebase Admin] Auth initialization failed:", e.message);
 }
 
-// Authentication helper for server-side authorization
-async function authenticateUser(req: express.Request): Promise<{ uid: string; email: string; isAdmin: boolean } | null> {
+// Strict server-side authentication helper using Firebase Admin ID token verification ONLY
+async function authenticateUser(req: express.Request): Promise<{ uid: string; email: string; isAdmin: boolean; rawToken: string } | null> {
   const authHeader = req.headers.authorization;
-  const token = authHeader?.startsWith('Bearer ') ? authHeader.split('Bearer ')[1] : ((req.body as any)?.idToken || req.query?.idToken as string);
-  if (!token) return null;
+  const token = authHeader?.startsWith('Bearer ')
+    ? authHeader.slice('Bearer '.length).trim()
+    : ((req.body as any)?.idToken || (req.query?.idToken as string) || '').trim();
+
+  if (!token || !adminAuth) return null;
 
   try {
-    let uid = '';
-    let email = '';
-
-    if (adminAuth) {
-      try {
-        const decoded = await adminAuth.verifyIdToken(token);
-        uid = decoded.uid;
-        email = (decoded.email || '').toLowerCase().trim();
-      } catch (adminErr: any) {
-        // Fallback for JWT decoding in dev environment
-      }
-    }
-
-    if (!uid) {
-      try {
-        const parts = token.split('.');
-        if (parts.length === 3) {
-          const payload = JSON.parse(Buffer.from(parts[1], 'base64').toString('utf8'));
-          if (payload && (payload.user_id || payload.sub)) {
-            uid = payload.user_id || payload.sub;
-            email = (payload.email || '').toLowerCase().trim();
-          }
-        }
-      } catch (e) {
-        console.warn("[Auth] Fallback token parse error:", e);
-      }
-    }
-
+    const decoded = await adminAuth.verifyIdToken(token);
+    const uid = decoded.uid;
+    const email = (decoded.email || '').toLowerCase().trim();
     if (!uid) return null;
 
     const adminEmails = [
@@ -134,13 +112,174 @@ async function authenticateUser(req: express.Request): Promise<{ uid: string; em
       try {
         const adminDoc = await firestore.collection('admins').doc(uid).get();
         if (adminDoc.exists) isAdmin = true;
-      } catch (e) {}
+      } catch {
+        // Ignore IAM errors on Starter Tier projects; known admin emails/UIDs are already evaluated
+      }
     }
 
-    return { uid, email, isAdmin };
+    return { uid, email, isAdmin, rawToken: token };
   } catch (err: any) {
-    console.error("[Auth] authenticateUser error:", err.message);
+    console.warn("[Auth] Invalid or expired Firebase ID token rejected:", err?.code || err?.message);
     return null;
+  }
+}
+
+// ==========================================
+// RESILIENT FIRESTORE HELPERS (Admin SDK + Authenticated REST Fallback)
+// ==========================================
+const FIRESTORE_REST_BASE = `https://firestore.googleapis.com/v1/projects/${preferredProjectId}/databases/${encodeURIComponent(databaseId)}/documents`;
+
+function isAdminIamDenied(err: any): boolean {
+  const msg = String(err?.message || '');
+  return err?.code === 7 || msg.includes('PERMISSION_DENIED') || msg.includes('Could not load the default credentials');
+}
+
+function toRestValue(val: any): any {
+  if (val === null || val === undefined) return { nullValue: null };
+  if (typeof val === 'boolean') return { booleanValue: val };
+  if (typeof val === 'number') {
+    return Number.isInteger(val) ? { integerValue: String(val) } : { doubleValue: val };
+  }
+  if (typeof val === 'string') return { stringValue: val };
+  if (val instanceof Date) return { timestampValue: val.toISOString() };
+  if (Array.isArray(val)) return { arrayValue: { values: val.map(toRestValue) } };
+  if (typeof val === 'object') {
+    const fields: Record<string, any> = {};
+    for (const [k, v] of Object.entries(val)) {
+      if (v !== undefined) fields[k] = toRestValue(v);
+    }
+    return { mapValue: { fields } };
+  }
+  return { stringValue: String(val) };
+}
+
+function fromRestValue(v: any): any {
+  if (!v || typeof v !== 'object') return null;
+  if ('nullValue' in v) return null;
+  if ('booleanValue' in v) return Boolean(v.booleanValue);
+  if ('integerValue' in v) return Number(v.integerValue);
+  if ('doubleValue' in v) return Number(v.doubleValue);
+  if ('stringValue' in v) return String(v.stringValue);
+  if ('timestampValue' in v) return v.timestampValue;
+  if ('arrayValue' in v) return (v.arrayValue?.values || []).map(fromRestValue);
+  if ('mapValue' in v) {
+    const out: Record<string, any> = {};
+    const fields = v.mapValue?.fields || {};
+    for (const [k, fv] of Object.entries(fields)) {
+      out[k] = fromRestValue(fv);
+    }
+    return out;
+  }
+  return null;
+}
+
+function fromRestDoc(docObj: any): { id: string; data: Record<string, any> } {
+  const name: string = docObj?.name || '';
+  const id = name.split('/').pop() || '';
+  const fields = docObj?.fields || {};
+  const data: Record<string, any> = {};
+  for (const [k, fv] of Object.entries(fields)) {
+    data[k] = fromRestValue(fv);
+  }
+  return { id, data };
+}
+
+function toRestFields(obj: Record<string, any>): Record<string, any> {
+  const fields: Record<string, any> = {};
+  for (const [k, v] of Object.entries(obj)) {
+    if (v === undefined) continue;
+    fields[k] = toRestValue(v);
+  }
+  return fields;
+}
+
+async function fsGetDoc(col: string, docId: string, rawToken?: string): Promise<Record<string, any> | null> {
+  try {
+    const snap = await firestore.collection(col).doc(docId).get();
+    return snap.exists ? { ...snap.data(), _docId: snap.id } : null;
+  } catch (err: any) {
+    if (!isAdminIamDenied(err) || !rawToken) throw err;
+    try {
+      const resp = await axios.get(`${FIRESTORE_REST_BASE}/${col}/${encodeURIComponent(docId)}`, {
+        headers: { Authorization: `Bearer ${rawToken}` },
+      });
+      const parsed = fromRestDoc(resp.data);
+      return { ...parsed.data, _docId: parsed.id };
+    } catch (restErr: any) {
+      if (restErr?.response?.status === 404) return null;
+      throw restErr;
+    }
+  }
+}
+
+async function fsListCollection(col: string, rawToken?: string, pageSize = 200): Promise<Array<{ id: string; data: Record<string, any> }>> {
+  try {
+    const snap = await firestore.collection(col).limit(pageSize).get();
+    return snap.docs.map((d: any) => ({ id: d.id, data: d.data() }));
+  } catch (err: any) {
+    if (!isAdminIamDenied(err) || !rawToken) throw err;
+    const resp = await axios.get(`${FIRESTORE_REST_BASE}/${col}?pageSize=${pageSize}`, {
+      headers: { Authorization: `Bearer ${rawToken}` },
+    });
+    const docs = resp.data?.documents || [];
+    return docs.map(fromRestDoc);
+  }
+}
+
+async function fsMergeDoc(col: string, docId: string, payload: Record<string, any>, rawToken?: string, deleteKeys: string[] = []): Promise<void> {
+  try {
+    const adminPayload: Record<string, any> = { ...payload };
+    for (const key of deleteKeys) {
+      adminPayload[key] = FieldValue.delete();
+    }
+    await firestore.collection(col).doc(docId).set(adminPayload, { merge: true });
+  } catch (err: any) {
+    if (!isAdminIamDenied(err) || !rawToken) throw err;
+    const restPayload: Record<string, any> = {};
+    const fieldPaths: string[] = [];
+    for (const [k, v] of Object.entries(payload)) {
+      if (v === undefined) continue;
+      // Convert Admin FieldValue sentinel timestamps to ISO string for REST fallback
+      if (v && typeof v === 'object' && v.constructor?.name?.includes('Timestamp')) {
+        restPayload[k] = new Date().toISOString();
+      } else if (v && typeof v === 'object' && Object.keys(v).length === 0 && v !== null) {
+        restPayload[k] = new Date().toISOString();
+      } else {
+        restPayload[k] = v;
+      }
+      fieldPaths.push(k);
+    }
+    for (const k of deleteKeys) {
+      if (!fieldPaths.includes(k)) fieldPaths.push(k);
+    }
+    const maskParams = fieldPaths.map((p) => `updateMask.fieldPaths=${encodeURIComponent(p)}`).join('&');
+    await axios.patch(
+      `${FIRESTORE_REST_BASE}/${col}/${encodeURIComponent(docId)}?${maskParams}`,
+      { fields: toRestFields(restPayload) },
+      { headers: { Authorization: `Bearer ${rawToken}` } }
+    );
+  }
+}
+
+async function fsAddDoc(col: string, payload: Record<string, any>, rawToken?: string): Promise<void> {
+  try {
+    await firestore.collection(col).add(payload);
+  } catch (err: any) {
+    if (!isAdminIamDenied(err) || !rawToken) throw err;
+    const restPayload: Record<string, any> = {};
+    for (const [k, v] of Object.entries(payload)) {
+      if (v === undefined) continue;
+      if (v && typeof v === 'object' && Object.keys(v).length === 0) {
+        restPayload[k] = new Date().toISOString();
+      } else {
+        restPayload[k] = v;
+      }
+    }
+    await axios.post(
+      `${FIRESTORE_REST_BASE}/${col}`,
+      { fields: toRestFields(restPayload) },
+      { headers: { Authorization: `Bearer ${rawToken}` } }
+    );
   }
 }
 
@@ -284,9 +423,9 @@ async function startServer() {
     }
   }
 
-  // Serve uploads statically
-  serverApp.use("/uploads", express.static(uploadsDir));
-  serverApp.use("/public/uploads", express.static(uploadsDir));
+  // Serve uploads statically with caching
+  serverApp.use("/uploads", express.static(uploadsDir, { maxAge: "1d" }));
+  serverApp.use("/public/uploads", express.static(uploadsDir, { maxAge: "1d" }));
   
   // Middleware to capture raw body for webhook verification and support large uncompressed image uploads
   serverApp.use(express.json({
@@ -1011,44 +1150,89 @@ async function processZapUPIPayment(orderId: string, verifiedAmount: any, transa
   });
 
   // ==========================================
-  // HOST MANAGEMENT SYSTEM (MODE-BASED APIS)
+  // HOST MANAGEMENT SYSTEM (DYNAMIC MODE-BASED APIS)
   // ==========================================
 
-  // Mode verification helper for server-side authorization
-  function matchBelongsToMode(match: any, targetModeId?: string, targetModeTitle?: string): boolean {
+  function normalizeServerModeId(id?: string): string {
+    if (!id) return '';
+    return String(id)
+      .toLowerCase()
+      .trim()
+      .replace(/^freefire_/, '')
+      .replace(/^bgmi_/, '')
+      .replace(/^pubg_/, '');
+  }
+
+  function findLiveModeDoc(
+    modes: Array<{ id: string; data: Record<string, any> }>,
+    modeId?: string,
+    modeDocId?: string
+  ): { docId: string; id: string; title: string; category: string; gameId: string; isActive: boolean } | null {
+    const targetDoc = (modeDocId || '').toLowerCase().trim();
+    const targetSlug = normalizeServerModeId(modeId);
+
+    for (const entry of modes) {
+      const d = entry.data;
+      const entryDocId = entry.id.toLowerCase().trim();
+      const entrySlug = normalizeServerModeId(d.id || entry.id);
+      if (
+        (targetDoc && entryDocId === targetDoc) ||
+        (targetSlug && (entrySlug === targetSlug || entryDocId === targetSlug))
+      ) {
+        return {
+          docId: entry.id,
+          id: d.id || entry.id,
+          title: d.title || d.id || entry.id,
+          category: d.category || d.subtitle || '',
+          gameId: d.gameId || 'freefire',
+          isActive: d.isActive !== false,
+        };
+      }
+    }
+    return null;
+  }
+
+  // Mode verification helper for server-side authorization (mirrors src/utils/modeUtils.ts)
+  function matchBelongsToMode(
+    match: any,
+    targetModeId?: string,
+    targetModeTitle?: string,
+    targetModeCategory?: string
+  ): boolean {
     if (!match || !targetModeId) return false;
-    const modeId = targetModeId.toLowerCase().trim().replace(/^freefire_/, '');
-    const matchModeId = (match.modeId || '').toLowerCase().trim().replace(/^freefire_/, '');
-    const matchCat = (match.category || '').toLowerCase().trim().replace(/^freefire_/, '');
-    const matchSection = (match.section || '').toLowerCase().trim();
-    const matchMode = (match.mode || '').toLowerCase().trim();
-    const matchTitle = (match.title || '').toLowerCase().trim();
+    const modeId = normalizeServerModeId(targetModeId);
+    const matchModeId = normalizeServerModeId(match.modeId);
+    const matchCat = normalizeServerModeId(match.category);
+    const matchSection = String(match.section || '').toLowerCase().trim();
+    const matchMode = String(match.mode || '').toLowerCase().trim();
+    const matchTitle = String(match.title || '').toLowerCase().trim();
 
-    // Direct ID or category matching
-    if (matchModeId && (matchModeId === modeId || matchModeId.includes(modeId))) return true;
-    if (matchCat && (matchCat === modeId || matchCat.includes(modeId))) return true;
+    if (matchModeId) {
+      if (matchModeId === modeId) return true;
+      if (matchModeId !== modeId) return false;
+    }
 
-    // Title matching if provided
+    if (matchCat && matchCat === modeId) return true;
+
     if (targetModeTitle) {
       const tLower = targetModeTitle.toLowerCase().trim();
       if (matchSection === tLower || matchMode === tLower || matchTitle.includes(tLower)) return true;
     }
 
-    // Canonical Freefire Modes
     if (modeId === 'cs_headshot' || modeId.includes('headshot')) {
       return matchSection.includes('headshot') || matchMode.includes('headshot') || matchTitle.includes('headshot') || matchCat.includes('headshot');
     }
-    if (modeId === 'free_match' || modeId.includes('free')) {
+    if (modeId === 'free_match' || modeId === 'free') {
       return matchSection.includes('free') || matchMode.includes('free') || matchTitle.includes('free') || match.entryFee === 0;
     }
     if (modeId === 'br_solo') {
-      return (matchSection.includes('battle') || !matchSection || matchSection === 'general') && (matchMode === 'solo' || matchModeId === 'br_solo' || matchTitle.includes('solo'));
+      return (matchSection.includes('battle') || !matchSection || matchSection === 'general') && (matchMode === 'solo' || matchTitle.includes('solo'));
     }
     if (modeId === 'br_duo') {
-      return (matchSection.includes('battle') || !matchSection || matchSection === 'general') && (matchMode === 'duo' || matchModeId === 'br_duo' || matchTitle.includes('duo'));
+      return (matchSection.includes('battle') || !matchSection || matchSection === 'general') && (matchMode === 'duo' || matchTitle.includes('duo'));
     }
     if (modeId === 'br_squad') {
-      return (matchSection.includes('battle') || !matchSection || matchSection === 'general') && (matchMode === 'squad' || matchModeId === 'br_squad' || matchTitle.includes('squad'));
+      return (matchSection.includes('battle') || !matchSection || matchSection === 'general') && (matchMode === 'squad' || matchTitle.includes('squad'));
     }
     if (modeId === 'cs_solo') {
       return matchSection.includes('clash') && (matchMode === 'solo' || matchTitle.includes('solo'));
@@ -1063,12 +1247,80 @@ async function processZapUPIPayment(orderId: string, verifiedAmount: any, transa
       return matchSection.includes('lone') && (matchMode === 'duo' || matchTitle.includes('duo'));
     }
 
-    const combined = `${matchTitle} ${matchSection} ${matchMode}`.replace(/[_-]/g, ' ');
-    const modeKeywords = modeId.replace(/[_-]/g, ' ');
-    return combined.includes(modeKeywords);
+    const modeKeywords = modeId.replace(/[_-]/g, ' ').trim();
+    const combined = `${matchTitle} ${matchSection} ${matchMode} ${matchCat}`.replace(/[_-]/g, ' ');
+    if (modeKeywords && combined.includes(modeKeywords)) return true;
+
+    if (targetModeCategory) {
+      const catLower = targetModeCategory.toLowerCase().trim();
+      if (catLower && matchSection === catLower) return true;
+    }
+
+    return false;
   }
 
-  // 1. Admin: Assign Game Mode Host Role
+  async function revokeHostRecord(
+    hostUserId: string,
+    hostData: Record<string, any> | null,
+    reason: 'admin_removed' | 'mode_deactivated' | 'mode_deleted',
+    actorUid: string,
+    actorEmail: string,
+    rawToken?: string
+  ): Promise<void> {
+    const nowTimestamp = FieldValue.serverTimestamp();
+
+    await fsMergeDoc(
+      'hosts',
+      hostUserId,
+      {
+        assignmentStatus: 'removed',
+        status: 'inactive',
+        revocationReason: reason,
+        removedAt: nowTimestamp,
+        removedByAdminId: actorUid,
+        removedByAdminEmail: actorEmail,
+        updatedAt: nowTimestamp,
+      },
+      rawToken
+    );
+
+    await fsMergeDoc(
+      'users',
+      hostUserId,
+      {
+        isHost: false,
+        updatedAt: nowTimestamp,
+      },
+      rawToken,
+      ['hostId', 'hostModeId', 'hostModeDocId', 'hostModeTitle', 'hostMatchId']
+    );
+
+    await fsAddDoc(
+      'hostLogs',
+      {
+        hostId: hostUserId,
+        hostEmail: hostData?.hostEmail || '',
+        hostName: hostData?.hostName || 'Host',
+        modeId: hostData?.modeId || '',
+        modeDocId: hostData?.modeDocId || '',
+        modeTitle: hostData?.modeTitle || '',
+        matchId: 'MODE_REVOCATION',
+        matchTitle: `Mode: ${hostData?.modeTitle || hostData?.modeId || 'All'}`,
+        action: reason === 'admin_removed' ? 'removed_from_host' : 'mode_revoked_host',
+        details: {
+          modeId: hostData?.modeId || '',
+          modeDocId: hostData?.modeDocId || '',
+          reason,
+          removedByAdminId: actorUid,
+          removedByAdminEmail: actorEmail,
+        },
+        timestamp: nowTimestamp,
+      },
+      rawToken
+    );
+  }
+
+  // 1. Admin: Assign Dynamic Game Mode Host Role (Does NOT touch Home Screen Live Matches)
   serverApp.post("/api/admin/assign-host", async (req, res) => {
     try {
       const authUser = await authenticateUser(req);
@@ -1076,74 +1328,100 @@ async function processZapUPIPayment(orderId: string, verifiedAmount: any, transa
         return res.status(403).json({ success: false, error: "Unauthorized: Admin privileges required" });
       }
 
-      const { hostUserId, modeId, modeTitle, gameId } = req.body;
-      if (!hostUserId || !modeId) {
-        return res.status(400).json({ success: false, error: "hostUserId and modeId are required" });
+      const { hostUserId, modeId, modeDocId, gameId } = req.body;
+      if (!hostUserId || (!modeId && !modeDocId)) {
+        return res.status(400).json({ success: false, error: "hostUserId and modeId/modeDocId are required" });
       }
 
-      // Check player
-      const userDoc = await firestore.collection('users').doc(hostUserId).get();
-      if (!userDoc.exists) {
+      // Verify target player exists & is not banned
+      const userData = await fsGetDoc('users', hostUserId, authUser.rawToken);
+      if (!userData) {
         return res.status(404).json({ success: false, error: "Target player account does not exist" });
       }
-      const userData = userDoc.data();
-      if (userData?.isBanned) {
+      if (userData.isBanned) {
         return res.status(400).json({ success: false, error: "Cannot assign host role: Player account is banned" });
       }
 
-      const hostDocRef = firestore.collection('hosts').doc(hostUserId);
+      // Verify the mode exists and is ACTIVE in the canonical Firestore gameModes collection
+      const allModes = await fsListCollection('gameModes', authUser.rawToken);
+      const liveMode = findLiveModeDoc(allModes, modeId, modeDocId);
+      if (!liveMode || !liveMode.isActive) {
+        return res.status(400).json({
+          success: false,
+          error: "Selected game mode does not exist or is currently inactive on the Home Screen."
+        });
+      }
+
+      const nowTs = FieldValue.serverTimestamp();
       const assignmentData = {
         id: hostUserId,
         userId: hostUserId,
         hostUserId: hostUserId,
-        hostEmail: userData?.email || '',
-        hostName: userData?.username || 'Host',
-        modeId: modeId,
-        modeTitle: modeTitle || modeId,
-        gameId: gameId || 'freefire',
+        hostEmail: userData.email || '',
+        hostName: userData.username || 'Host',
+        modeId: liveMode.id,
+        modeDocId: liveMode.docId,
+        modeTitle: liveMode.title,
+        gameId: liveMode.gameId || gameId || 'freefire',
         assignedByAdminId: authUser.uid,
         assignedByAdminEmail: authUser.email,
-        assignedAt: FieldValue.serverTimestamp(),
+        assignedAt: nowTs,
         assignmentStatus: 'active',
         status: 'active',
-        permittedCategories: [modeId],
-        updatedAt: FieldValue.serverTimestamp()
+        permittedCategories: [liveMode.id, liveMode.docId],
+        updatedAt: nowTs
       };
 
-      await hostDocRef.set(assignmentData, { merge: true });
+      await fsMergeDoc('hosts', hostUserId, assignmentData, authUser.rawToken, ['revocationReason', 'removedAt', 'removedByAdminId', 'removedByAdminEmail']);
 
-      // Update player profile
-      await firestore.collection('users').doc(hostUserId).update({
-        isHost: true,
-        hostId: hostUserId,
-        hostModeId: modeId,
-        hostModeTitle: modeTitle || modeId,
-        updatedAt: FieldValue.serverTimestamp()
-      });
-
-      // Log in hostLogs
-      await firestore.collection('hostLogs').add({
-        hostId: hostUserId,
-        hostEmail: userData?.email || '',
-        hostName: userData?.username || 'Host',
-        modeId: modeId,
-        modeTitle: modeTitle || modeId,
-        matchId: 'MODE_ASSIGNMENT',
-        matchTitle: `Mode: ${modeTitle || modeId}`,
-        action: 'assigned_as_host',
-        details: {
-          modeId,
-          modeTitle: modeTitle || modeId,
-          assignedByAdminId: authUser.uid,
-          assignedByAdminEmail: authUser.email
+      // Update player profile (never grants admin privileges, never touches wallet or matches)
+      await fsMergeDoc(
+        'users',
+        hostUserId,
+        {
+          isHost: true,
+          hostId: hostUserId,
+          hostModeId: liveMode.id,
+          hostModeDocId: liveMode.docId,
+          hostModeTitle: liveMode.title,
+          updatedAt: nowTs
         },
-        timestamp: FieldValue.serverTimestamp()
-      });
+        authUser.rawToken
+      );
+
+      // Immutable audit log
+      await fsAddDoc(
+        'hostLogs',
+        {
+          hostId: hostUserId,
+          hostEmail: userData.email || '',
+          hostName: userData.username || 'Host',
+          modeId: liveMode.id,
+          modeDocId: liveMode.docId,
+          modeTitle: liveMode.title,
+          matchId: 'MODE_ASSIGNMENT',
+          matchTitle: `Mode: ${liveMode.title}`,
+          action: 'assigned_as_host',
+          details: {
+            modeId: liveMode.id,
+            modeDocId: liveMode.docId,
+            modeTitle: liveMode.title,
+            assignedByAdminId: authUser.uid,
+            assignedByAdminEmail: authUser.email
+          },
+          timestamp: nowTs
+        },
+        authUser.rawToken
+      );
 
       return res.json({
         success: true,
-        message: `Successfully assigned ${userData?.username} as host for mode "${modeTitle || modeId}"`,
-        assignment: assignmentData
+        message: `Successfully assigned ${userData.username} as host for mode "${liveMode.title}"`,
+        assignment: {
+          ...assignmentData,
+          assignedAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        }
       });
     } catch (err: any) {
       console.error("[Assign Host Error]", err);
@@ -1164,41 +1442,8 @@ async function processZapUPIPayment(orderId: string, verifiedAmount: any, transa
         return res.status(400).json({ success: false, error: "hostUserId is required" });
       }
 
-      const hostDoc = await firestore.collection('hosts').doc(hostUserId).get();
-      const hostData = hostDoc.data();
-
-      await firestore.collection('hosts').doc(hostUserId).update({
-        assignmentStatus: 'removed',
-        status: 'inactive',
-        removedAt: FieldValue.serverTimestamp(),
-        removedByAdminId: authUser.uid,
-        removedByAdminEmail: authUser.email
-      });
-
-      await firestore.collection('users').doc(hostUserId).update({
-        isHost: false,
-        hostModeId: FieldValue.delete(),
-        hostModeTitle: FieldValue.delete(),
-        updatedAt: FieldValue.serverTimestamp()
-      });
-
-      // Log
-      await firestore.collection('hostLogs').add({
-        hostId: hostUserId,
-        hostEmail: hostData?.hostEmail || '',
-        hostName: hostData?.hostName || 'Host',
-        modeId: hostData?.modeId || '',
-        modeTitle: hostData?.modeTitle || '',
-        matchId: 'MODE_REVOCATION',
-        matchTitle: `Mode: ${hostData?.modeTitle || hostData?.modeId || 'All'}`,
-        action: 'removed_from_host',
-        details: {
-          modeId: hostData?.modeId,
-          removedByAdminId: authUser.uid,
-          removedByAdminEmail: authUser.email
-        },
-        timestamp: FieldValue.serverTimestamp()
-      });
+      const hostData = await fsGetDoc('hosts', hostUserId, authUser.rawToken);
+      await revokeHostRecord(hostUserId, hostData, 'admin_removed', authUser.uid, authUser.email, authUser.rawToken);
 
       return res.json({ success: true, message: "Host permissions successfully revoked" });
     } catch (err: any) {
@@ -1207,7 +1452,55 @@ async function processZapUPIPayment(orderId: string, verifiedAmount: any, transa
     }
   });
 
-  // 3. Host: Fetch Active Assignment and Eligible Mode Matches
+  // 2B. Admin: Revoke All Active Hosts Assigned to a Deleted or Deactivated Mode
+  serverApp.post("/api/admin/modes/revoke-hosts", async (req, res) => {
+    try {
+      const authUser = await authenticateUser(req);
+      if (!authUser || !authUser.isAdmin) {
+        return res.status(403).json({ success: false, error: "Unauthorized: Admin privileges required" });
+      }
+
+      const { modeId, modeDocId, reason } = req.body;
+      if (!modeId && !modeDocId) {
+        return res.status(400).json({ success: false, error: "modeId or modeDocId is required" });
+      }
+
+      const targetDocLower = String(modeDocId || '').toLowerCase().trim();
+      const targetSlug = normalizeServerModeId(modeId);
+      const revokeReason: 'mode_deactivated' | 'mode_deleted' =
+        reason === 'mode_deactivated' ? 'mode_deactivated' : 'mode_deleted';
+
+      const allHosts = await fsListCollection('hosts', authUser.rawToken);
+      let revokedCount = 0;
+
+      for (const h of allHosts) {
+        if (h.data.assignmentStatus !== 'active') continue;
+        const hDoc = String(h.data.modeDocId || '').toLowerCase().trim();
+        const hSlug = normalizeServerModeId(h.data.modeId);
+        const matchesMode =
+          (targetDocLower && hDoc && hDoc === targetDocLower) ||
+          (targetSlug && hSlug && hSlug === targetSlug);
+
+        if (matchesMode) {
+          await revokeHostRecord(h.id, h.data, revokeReason, authUser.uid, authUser.email, authUser.rawToken);
+          revokedCount += 1;
+        }
+      }
+
+      return res.json({
+        success: true,
+        revokedCount,
+        message: revokedCount > 0
+          ? `Revoked ${revokedCount} active host assignment(s) for removed/deactivated mode.`
+          : 'No active host assignments required revocation.'
+      });
+    } catch (err: any) {
+      console.error("[Mode Revoke Hosts Error]", err);
+      return res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // 3. Host: Fetch Active Assignment (Live-Synced with Home Screen Modes) and Eligible Matches
   serverApp.get("/api/host/assignment", async (req, res) => {
     try {
       const authUser = await authenticateUser(req);
@@ -1215,37 +1508,72 @@ async function processZapUPIPayment(orderId: string, verifiedAmount: any, transa
         return res.status(401).json({ success: false, error: "Authentication required" });
       }
 
-      const hostDoc = await firestore.collection('hosts').doc(authUser.uid).get();
-      if (!hostDoc.exists || hostDoc.data()?.assignmentStatus !== 'active') {
-        return res.json({ success: true, hasActiveAssignment: false });
+      const userData = await fsGetDoc('users', authUser.uid, authUser.rawToken);
+      if (userData?.isBanned) {
+        return res.json({
+          success: true,
+          hasActiveAssignment: false,
+          revokedMessage: "Your account is currently suspended and cannot access host tools."
+        });
       }
 
-      const assignment = hostDoc.data();
-      const assignedModeId = assignment?.modeId;
-      const assignedModeTitle = assignment?.modeTitle;
+      const hostData = await fsGetDoc('hosts', authUser.uid, authUser.rawToken);
+      if (!hostData || hostData.assignmentStatus !== 'active') {
+        const revokedMsg =
+          hostData?.revocationReason === 'mode_deleted'
+            ? "Your assigned game mode was removed by an administrator. Host access has been revoked."
+            : hostData?.revocationReason === 'mode_deactivated'
+            ? "Your assigned game mode was deactivated by an administrator. Host access has been revoked."
+            : undefined;
+        return res.json({ success: true, hasActiveAssignment: false, revokedMessage: revokedMsg });
+      }
 
-      // Query all non-completed matches
-      const matchesSnap = await firestore.collection('matches')
-        .where('status', 'in', ['upcoming', 'ongoing', 'active', 'room_ready'])
-        .get();
+      // Live verify that the assigned mode STILL EXISTS and is ACTIVE on the Home Screen
+      const allModes = await fsListCollection('gameModes', authUser.rawToken);
+      const liveMode = findLiveModeDoc(allModes, hostData.modeId, hostData.modeDocId);
+      if (!liveMode || !liveMode.isActive) {
+        // Attempt server-side cleanup if Admin SDK is permitted; always deny immediately regardless
+        try {
+          await revokeHostRecord(
+            authUser.uid,
+            hostData,
+            !liveMode ? 'mode_deleted' : 'mode_deactivated',
+            'system_mode_sync',
+            'system@smartbattle'
+          );
+        } catch {
+          // Safe to ignore if running without Admin SDK write IAM; access is still strictly denied below
+        }
+        return res.json({
+          success: true,
+          hasActiveAssignment: false,
+          revokedMessage: "Your assigned game mode is no longer active on the Home Screen. Host access has been revoked."
+        });
+      }
 
-      const allMatches = matchesSnap.docs.map((d: any) => ({ id: d.id, ...d.data() }));
-      
-      // Filter matches belonging to the assigned mode (or legacy matchId)
-      const eligibleMatches = allMatches.filter((m: any) => {
-        if (assignedModeId && matchBelongsToMode(m, assignedModeId, assignedModeTitle)) {
-          return true;
-        }
-        if (assignment?.matchId && m.id === assignment.matchId) {
-          return true;
-        }
-        return false;
-      });
+      // Sync latest live mode title & category
+      const syncedAssignment = {
+        ...hostData,
+        modeId: liveMode.id,
+        modeDocId: liveMode.docId,
+        modeTitle: liveMode.title,
+        gameId: liveMode.gameId,
+      };
+
+      const allMatchDocs = await fsListCollection('matches', authUser.rawToken, 300);
+      const activeStatuses = new Set(['upcoming', 'ongoing', 'active', 'room_ready', 'live']);
+      const eligibleMatches = allMatchDocs
+        .map((m) => ({ id: m.id, ...m.data }))
+        .filter((m: any) => {
+          const st = String(m.status || 'upcoming').toLowerCase();
+          if (st === 'completed' || !activeStatuses.has(st)) return false;
+          return matchBelongsToMode(m, liveMode.id, liveMode.title, liveMode.category);
+        });
 
       return res.json({
         success: true,
         hasActiveAssignment: true,
-        assignment,
+        assignment: syncedAssignment,
         matches: eligibleMatches
       });
     } catch (err: any) {
@@ -1254,7 +1582,7 @@ async function processZapUPIPayment(orderId: string, verifiedAmount: any, transa
     }
   });
 
-  // 4. Host: Update Room Credentials for an Eligible Match in Assigned Mode
+  // 4. Host: Update Room Credentials for an Eligible Match in Assigned Active Mode
   serverApp.post("/api/host/update-room", async (req, res) => {
     try {
       const authUser = await authenticateUser(req);
@@ -1263,61 +1591,78 @@ async function processZapUPIPayment(orderId: string, verifiedAmount: any, transa
       }
 
       const { matchId, roomId, roomPassword, roomReleaseTime } = req.body;
-      if (!matchId) {
+      if (!matchId || typeof matchId !== 'string') {
         return res.status(400).json({ success: false, error: "matchId is required" });
       }
 
-      const matchDoc = await firestore.collection('matches').doc(matchId).get();
-      if (!matchDoc.exists) {
+      const matchData = await fsGetDoc('matches', matchId, authUser.rawToken);
+      if (!matchData) {
         return res.status(404).json({ success: false, error: "Match not found" });
       }
-      const matchData = matchDoc.data();
+      if (matchData.status === 'completed') {
+        return res.status(400).json({ success: false, error: "Cannot update room credentials on a completed match" });
+      }
 
-      // Authorization: Check that host has an active assignment and match belongs to host's mode
+      // Authorization: Verify non-banned active host + active Home Screen mode + match belongs to mode
       if (!authUser.isAdmin) {
-        const hostDoc = await firestore.collection('hosts').doc(authUser.uid).get();
-        if (!hostDoc.exists || hostDoc.data()?.assignmentStatus !== 'active') {
+        const userData = await fsGetDoc('users', authUser.uid, authUser.rawToken);
+        if (userData?.isBanned) {
+          return res.status(403).json({ success: false, error: "Unauthorized: Account is banned" });
+        }
+
+        const hostData = await fsGetDoc('hosts', authUser.uid, authUser.rawToken);
+        if (!hostData || hostData.assignmentStatus !== 'active') {
           return res.status(403).json({ success: false, error: "Unauthorized: No active host permissions found" });
         }
-        const hostData = hostDoc.data();
-        const isPermitted = 
-          matchBelongsToMode(matchData, hostData?.modeId, hostData?.modeTitle) ||
-          hostData?.matchId === matchId;
 
+        const allModes = await fsListCollection('gameModes', authUser.rawToken);
+        const liveMode = findLiveModeDoc(allModes, hostData.modeId, hostData.modeDocId);
+        if (!liveMode || !liveMode.isActive) {
+          return res.status(403).json({
+            success: false,
+            error: "Unauthorized: Your assigned game mode has been deactivated or removed."
+          });
+        }
+
+        const isPermitted = matchBelongsToMode(matchData, liveMode.id, liveMode.title, liveMode.category);
         if (!isPermitted) {
-          return res.status(403).json({ 
-            success: false, 
-            error: `Unauthorized: You are assigned to host mode "${hostData?.modeTitle || hostData?.modeId}", but match "${matchData?.title}" belongs to a different mode.` 
+          return res.status(403).json({
+            success: false,
+            error: `Unauthorized: You are assigned to host mode "${liveMode.title}", but match "${matchData.title}" belongs to a different mode.`
           });
         }
       }
 
-      const updatePayload: any = {
-        roomId: roomId || '',
-        roomPassword: roomPassword || '',
-        roomReleaseTime: roomReleaseTime || '',
+      const updatePayload: Record<string, any> = {
+        roomId: String(roomId || '').trim(),
+        roomPassword: String(roomPassword || '').trim(),
+        roomReleaseTime: String(roomReleaseTime || '').trim(),
         updatedAt: FieldValue.serverTimestamp()
       };
-      if (roomId) {
+      if (updatePayload.roomId) {
         updatePayload.status = 'room_ready';
       }
 
-      await firestore.collection('matches').doc(matchId).update(updatePayload);
+      await fsMergeDoc('matches', matchId, updatePayload, authUser.rawToken);
 
-      await firestore.collection('hostLogs').add({
-        hostId: authUser.uid,
-        hostEmail: authUser.email,
-        hostName: authUser.email,
-        matchId: matchId,
-        matchTitle: matchData?.title || '',
-        action: 'updated_room_credentials',
-        details: {
-          roomId,
-          hasPassword: Boolean(roomPassword),
-          roomReleaseTime
+      await fsAddDoc(
+        'hostLogs',
+        {
+          hostId: authUser.uid,
+          hostEmail: authUser.email,
+          hostName: authUser.email,
+          matchId: matchId,
+          matchTitle: matchData.title || '',
+          action: 'updated_room_credentials',
+          details: {
+            roomId: updatePayload.roomId,
+            hasPassword: Boolean(updatePayload.roomPassword),
+            roomReleaseTime: updatePayload.roomReleaseTime
+          },
+          timestamp: FieldValue.serverTimestamp()
         },
-        timestamp: FieldValue.serverTimestamp()
-      });
+        authUser.rawToken
+      );
 
       return res.json({ success: true, message: "Room credentials updated successfully" });
     } catch (err: any) {
@@ -1326,7 +1671,7 @@ async function processZapUPIPayment(orderId: string, verifiedAmount: any, transa
     }
   });
 
-  // 5. Host: Submit Match Result for Verification (Mode-Authorized)
+  // 5. Host: Submit Match Result for Admin Verification (Mode-Authorized, Cannot Self-Approve)
   serverApp.post("/api/host/submit-result", async (req, res) => {
     try {
       const authUser = await authenticateUser(req);
@@ -1339,38 +1684,48 @@ async function processZapUPIPayment(orderId: string, verifiedAmount: any, transa
         return res.status(400).json({ success: false, error: "matchId and results array are required" });
       }
 
-      const matchDoc = await firestore.collection('matches').doc(matchId).get();
-      if (!matchDoc.exists) {
+      const matchData = await fsGetDoc('matches', matchId, authUser.rawToken);
+      if (!matchData) {
         return res.status(404).json({ success: false, error: "Match not found" });
       }
-      const matchData = matchDoc.data();
-      if (matchData?.status === 'completed') {
+      if (matchData.status === 'completed') {
         return res.status(400).json({ success: false, error: "Match has already been declared and completed" });
       }
 
-      // Authorization: Check that host has an active assignment and match belongs to host's mode
+      // Authorization: Verify non-banned active host + active Home Screen mode + match belongs to mode
       if (!authUser.isAdmin) {
-        const hostDoc = await firestore.collection('hosts').doc(authUser.uid).get();
-        if (!hostDoc.exists || hostDoc.data()?.assignmentStatus !== 'active') {
+        const userData = await fsGetDoc('users', authUser.uid, authUser.rawToken);
+        if (userData?.isBanned) {
+          return res.status(403).json({ success: false, error: "Unauthorized: Account is banned" });
+        }
+
+        const hostData = await fsGetDoc('hosts', authUser.uid, authUser.rawToken);
+        if (!hostData || hostData.assignmentStatus !== 'active') {
           return res.status(403).json({ success: false, error: "Unauthorized: No active host permissions found" });
         }
-        const hostData = hostDoc.data();
-        const isPermitted = 
-          matchBelongsToMode(matchData, hostData?.modeId, hostData?.modeTitle) ||
-          hostData?.matchId === matchId;
 
+        const allModes = await fsListCollection('gameModes', authUser.rawToken);
+        const liveMode = findLiveModeDoc(allModes, hostData.modeId, hostData.modeDocId);
+        if (!liveMode || !liveMode.isActive) {
+          return res.status(403).json({
+            success: false,
+            error: "Unauthorized: Your assigned game mode has been deactivated or removed."
+          });
+        }
+
+        const isPermitted = matchBelongsToMode(matchData, liveMode.id, liveMode.title, liveMode.category);
         if (!isPermitted) {
-          return res.status(403).json({ 
-            success: false, 
-            error: `Unauthorized: You can only submit results for matches belonging to your assigned mode (${hostData?.modeTitle || hostData?.modeId})` 
+          return res.status(403).json({
+            success: false,
+            error: `Unauthorized: You can only submit results for matches belonging to your assigned mode (${liveMode.title})`
           });
         }
       }
 
       const submissionData = {
         matchId,
-        matchTitle: matchData?.title || '',
-        matchCategory: matchData?.category || matchData?.section || '',
+        matchTitle: matchData.title || '',
+        matchCategory: matchData.category || matchData.section || '',
         submittedByHostId: authUser.uid,
         submittedByHostEmail: authUser.email,
         submittedAt: FieldValue.serverTimestamp(),
@@ -1379,21 +1734,25 @@ async function processZapUPIPayment(orderId: string, verifiedAmount: any, transa
         proofScreenshotUrl: proofScreenshotUrl || null
       };
 
-      await firestore.collection('pendingResults').doc(matchId).set(submissionData, { merge: true });
+      await fsMergeDoc('pendingResults', matchId, submissionData, authUser.rawToken);
 
-      await firestore.collection('hostLogs').add({
-        hostId: authUser.uid,
-        hostEmail: authUser.email,
-        hostName: authUser.email,
-        matchId: matchId,
-        matchTitle: matchData?.title || '',
-        action: 'submitted_match_result',
-        details: {
-          playerCount: results.length,
-          timestamp: new Date().toISOString()
+      await fsAddDoc(
+        'hostLogs',
+        {
+          hostId: authUser.uid,
+          hostEmail: authUser.email,
+          hostName: authUser.email,
+          matchId: matchId,
+          matchTitle: matchData.title || '',
+          action: 'submitted_match_result',
+          details: {
+            playerCount: results.length,
+            timestamp: new Date().toISOString()
+          },
+          timestamp: FieldValue.serverTimestamp()
         },
-        timestamp: FieldValue.serverTimestamp()
-      });
+        authUser.rawToken
+      );
 
       return res.json({
         success: true,
@@ -1605,11 +1964,12 @@ async function processZapUPIPayment(orderId: string, verifiedAmount: any, transa
     next(err);
   });
 
-  // Serve static assets reliably for mobile browsers & Android WebView
-  serverApp.use("/images", express.static(path.join(process.cwd(), "public/images")));
-  serverApp.use("/assets", express.static(path.join(process.cwd(), "public/assets")));
-  serverApp.use("/src/assets", express.static(path.join(process.cwd(), "src/assets")));
-  serverApp.use("/uploads", express.static(path.join(process.cwd(), "public/uploads")));
+  // Serve static assets reliably with HTTP cache headers for mobile browsers & Android WebView
+  const staticCacheOpts = { maxAge: "1d", etag: true, lastModified: true };
+  serverApp.use("/images", express.static(path.join(process.cwd(), "public/images"), staticCacheOpts));
+  serverApp.use("/assets", express.static(path.join(process.cwd(), "public/assets"), staticCacheOpts));
+  serverApp.use("/src/assets", express.static(path.join(process.cwd(), "src/assets"), staticCacheOpts));
+  serverApp.use("/uploads", express.static(path.join(process.cwd(), "public/uploads"), staticCacheOpts));
 
   // Vite middleware for development
   if (process.env.NODE_ENV !== "production") {

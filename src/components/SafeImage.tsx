@@ -9,11 +9,15 @@ interface SafeImageProps {
   fallbackSrc?: string;
   objectFit?: 'cover' | 'contain' | 'fill' | 'none' | 'scale-down';
   showLoader?: boolean;
+  loading?: 'lazy' | 'eager';
 }
 
 const PRIMARY_LOGO = "/logo.png";
 const VECTOR_LOGO = "/logo.svg";
 const DEFAULT_GAMING_WALLPAPER = "/images/regenerated_image_1791755547255.png";
+
+// Module-level memory of already-loaded image URLs so navigating back to Home never flashes skeletons/spinners
+const loadedImageUrls = new Set<string>();
 
 const OBJECT_FIT_MAP: Record<string, string> = {
   cover: 'object-cover',
@@ -56,102 +60,120 @@ export function normalizeImagePath(path?: string): string {
   return p;
 }
 
-export default function SafeImage({ 
+const SafeImage = React.memo(function SafeImage({ 
   src, 
   alt = "Image", 
   className = "", 
   imgClassName = "",
   fallbackSrc,
   objectFit = 'cover',
-  showLoader = true
+  showLoader = true,
+  loading = 'lazy',
 }: SafeImageProps) {
-  const [isLoading, setIsLoading] = useState(true);
+  const initialSrc = normalizeImagePath(src);
+  const [currentSrc, setCurrentSrc] = useState<string>(initialSrc);
+  const [isLoading, setIsLoading] = useState<boolean>(() => !loadedImageUrls.has(initialSrc));
   const [hasError, setHasError] = useState(false);
-  const [currentSrc, setCurrentSrc] = useState<string>(() => normalizeImagePath(src));
   const [retryStage, setRetryStage] = useState(0);
   const imgRef = useRef<HTMLImageElement | null>(null);
 
   useEffect(() => {
     const normalized = normalizeImagePath(src);
+    if (normalized === currentSrc) {
+      if (loadedImageUrls.has(normalized) || (imgRef.current?.complete && imgRef.current.naturalWidth > 0)) {
+        loadedImageUrls.add(normalized);
+        setIsLoading(false);
+      }
+      return;
+    }
+
     setCurrentSrc(normalized);
     setHasError(false);
     setRetryStage(0);
 
-    // Fast check: if the DOM node already has this image loaded
-    if (imgRef.current && imgRef.current.complete && imgRef.current.naturalWidth > 0) {
+    if (loadedImageUrls.has(normalized)) {
+      setIsLoading(false);
+    } else if (imgRef.current && imgRef.current.complete && imgRef.current.naturalWidth > 0 && imgRef.current.getAttribute('src') === normalized) {
+      loadedImageUrls.add(normalized);
       setIsLoading(false);
     } else {
       setIsLoading(true);
     }
-  }, [src]);
+  }, [src, currentSrc]);
 
   // Check if image is already cached/complete immediately
   useEffect(() => {
+    if (loadedImageUrls.has(currentSrc)) {
+      setIsLoading(false);
+      return;
+    }
     if (imgRef.current && imgRef.current.complete && imgRef.current.naturalWidth > 0) {
+      loadedImageUrls.add(currentSrc);
       setIsLoading(false);
     }
   }, [currentSrc]);
 
-  // Network timeout watchdog (5s) to avoid staying in infinite loader state
-  useEffect(() => {
-    if (!isLoading || hasError) return;
-    const timer = setTimeout(() => {
-      if (imgRef.current && !imgRef.current.complete) {
-        handleError();
-      } else if (imgRef.current && imgRef.current.complete) {
-        setIsLoading(false);
-      }
-    }, 5000);
-    return () => clearTimeout(timer);
-  }, [isLoading, currentSrc, hasError]);
-
-  const handleLoad = () => {
-    setIsLoading(false);
-    setHasError(false);
-  };
-
   const handleError = () => {
     if (retryStage === 0) {
-      // Step 1: try fallbackSrc or DEFAULT_GAMING_WALLPAPER
       const targetFallback = fallbackSrc ? normalizeImagePath(fallbackSrc) : DEFAULT_GAMING_WALLPAPER;
       if (currentSrc !== targetFallback) {
         setRetryStage(1);
         setCurrentSrc(targetFallback);
+        setIsLoading(!loadedImageUrls.has(targetFallback));
         return;
       }
       setRetryStage(1);
     }
     
     if (retryStage === 1) {
-      // Step 2: try PRIMARY_LOGO
       if (currentSrc !== PRIMARY_LOGO) {
         setRetryStage(2);
         setCurrentSrc(PRIMARY_LOGO);
+        setIsLoading(!loadedImageUrls.has(PRIMARY_LOGO));
         return;
       }
       setRetryStage(2);
     }
 
     if (retryStage === 2) {
-      // Step 3: try VECTOR_LOGO
       if (currentSrc !== VECTOR_LOGO) {
         setRetryStage(3);
         setCurrentSrc(VECTOR_LOGO);
+        setIsLoading(!loadedImageUrls.has(VECTOR_LOGO));
         return;
       }
       setRetryStage(3);
     }
 
-    // Final stage: Show fallback UI badge
     setHasError(true);
     setIsLoading(false);
+  };
+
+  // Slow-network watchdog (12s) so slow 3G mobile networks can finish downloading without premature aborts
+  useEffect(() => {
+    if (!isLoading || hasError) return;
+    const timer = setTimeout(() => {
+      if (imgRef.current && !imgRef.current.complete) {
+        handleError();
+      } else if (imgRef.current && imgRef.current.complete && imgRef.current.naturalWidth > 0) {
+        loadedImageUrls.add(currentSrc);
+        setIsLoading(false);
+      }
+    }, 12000);
+    return () => clearTimeout(timer);
+  }, [isLoading, currentSrc, hasError, retryStage]);
+
+  const handleLoad = () => {
+    loadedImageUrls.add(currentSrc);
+    setIsLoading(false);
+    setHasError(false);
   };
 
   const fitClass = OBJECT_FIT_MAP[objectFit] || 'object-cover';
 
   return (
     <div className={`relative overflow-hidden bg-neutral-900 ${className}`}>
-      {/* Background / Placeholder during loading */}
+      {/* Background / Placeholder during initial load only */}
       {isLoading && !hasError && (
         <div className="absolute inset-0 bg-[#070e1e] flex flex-col items-center justify-center p-2 z-0">
           <img 
@@ -161,20 +183,20 @@ export default function SafeImage({
             loading="eager"
           />
           {showLoader && (
-            <div className="absolute inset-0 flex items-center justify-center bg-black/30 backdrop-blur-[1px]">
+            <div className="absolute inset-0 flex items-center justify-center bg-black/25">
               <Loader2 className="text-cyan-400 animate-spin" size={16} />
             </div>
           )}
         </div>
       )}
 
-      {/* Main Image */}
+      {/* Main Image — no key={currentSrc} so DOM element is never torn down/recreated */}
       {!hasError ? (
         <img
           ref={imgRef}
-          key={currentSrc}
           src={currentSrc}
           alt={alt}
+          loading={loading}
           onLoad={handleLoad}
           onError={handleError}
           decoding="async"
@@ -195,4 +217,6 @@ export default function SafeImage({
       )}
     </div>
   );
-}
+});
+
+export default SafeImage;

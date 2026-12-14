@@ -1,6 +1,5 @@
-import React, { useState, useEffect, useRef } from 'react';
-import { AnimatePresence, motion } from 'motion/react';
-import { Routes, Route, useNavigate, useLocation, Navigate, useParams } from 'react-router-dom';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { Routes, Route, useNavigate, useLocation, Navigate } from 'react-router-dom';
 import { Page, User } from './types';
 import Header from './components/Header';
 import BottomNav from './components/BottomNav';
@@ -9,6 +8,7 @@ import { onAuthStateChanged, onIdTokenChanged } from 'firebase/auth';
 import { AuthLogger } from './utils/authDiagnostics';
 import { doc, getDoc, setDoc, deleteDoc, serverTimestamp, collection, query, where, getDocs, writeBatch, onSnapshot, increment, updateDoc } from 'firebase/firestore';
 import { GAMES } from './constants';
+import { AppDataProvider } from './context/AppDataContext';
 
 // Pages
 import Auth from './pages/Auth';
@@ -100,10 +100,44 @@ const pathToPage: Record<string, Page> = {
 function ScrollToTop() {
   const { pathname } = useLocation();
   useEffect(() => {
-    window.scrollTo({ top: 0, behavior: 'smooth' });
+    window.scrollTo({ top: 0, behavior: 'auto' });
   }, [pathname]);
   return null;
 }
+
+interface ProtectedRouteProps {
+  loading: boolean;
+  isLoggedIn: boolean;
+  user: User | null;
+  children: React.ReactNode;
+}
+
+// Top-level stable ProtectedRoute component (NEVER declared inside App() to avoid remounting pages on every state update)
+const ProtectedRoute: React.FC<ProtectedRouteProps> = ({ loading, isLoggedIn, user, children }) => {
+  // 1. While initial session is being restored/verified from storage, never redirect to login
+  if (loading) {
+    return (
+      <div className="min-h-screen bg-[#07152b] flex flex-col items-center justify-center p-6 text-white select-none">
+        <div className="w-8 h-8 border-2 border-cyan-400 border-t-transparent rounded-full animate-spin" />
+        <p className="mt-4 text-[10px] font-black uppercase tracking-widest text-slate-400">Verifying session...</p>
+      </div>
+    );
+  }
+  // 2. Only if fully checked and user is not logged in, redirect to login
+  if (!isLoggedIn) {
+    return <Navigate to="/login" replace />;
+  }
+  // 3. User is logged in, but Firestore profile is streaming
+  if (!user) {
+    return (
+      <div className="flex flex-col items-center justify-center pt-24">
+        <div className="w-8 h-8 border-2 border-primary border-t-transparent rounded-full animate-spin" />
+        <p className="mt-4 text-[10px] font-black uppercase tracking-widest text-neutral-500">Loading profile...</p>
+      </div>
+    );
+  }
+  return <>{children}</>;
+};
 
 export default function App() {
   const navigate = useNavigate();
@@ -135,6 +169,7 @@ export default function App() {
   const [joinedMatchIds, setJoinedMatchIds] = useState<string[]>([]);
   const hasSeededRef = useRef(false);
   const isProcessingReferralRef = useRef(false);
+  const lastUserSnapshotRef = useRef<string>('');
 
   // Proactively manage & refresh session tokens when waking from tab suspension, backgrounding, or 1-2 hours inactivity
   useEffect(() => {
@@ -325,46 +360,6 @@ export default function App() {
           // Ignore permission warnings
         }
 
-        // Ensure Free Match mode
-        try {
-          const freeMatchRef = doc(db, 'gameModes', 'freefire_free_match');
-          const freeMatchDoc = await getDoc(freeMatchRef);
-          if (!freeMatchDoc.exists() || freeMatchDoc.data()?.image?.includes('1791755555487')) {
-            await setDoc(freeMatchRef, {
-              id: 'free_match',
-              gameId: 'freefire',
-              title: 'FREE MATCH',
-              subtitle: 'Free Entry',
-              category: 'Free Match',
-              image: '/images/regenerated_image_1791756013539.png',
-              order: 3
-            }, { merge: true });
-            console.log('Seeded freefire_free_match');
-          }
-        } catch (e) {
-          // Ignore
-        }
-
-        // Ensure CS Headshot mode
-        try {
-          const csHeadshotRef = doc(db, 'gameModes', 'freefire_cs_headshot');
-          const csHeadshotDoc = await getDoc(csHeadshotRef);
-          if (!csHeadshotDoc.exists() || csHeadshotDoc.data()?.image?.includes('1791755557083') || csHeadshotDoc.data()?.image?.startsWith('/src/assets/images/')) {
-            await setDoc(csHeadshotRef, {
-              id: 'cs_headshot',
-              gameId: 'freefire',
-              title: 'CS HEADSHOT',
-              subtitle: 'Only Headshot',
-              category: 'CS Headshot',
-              image: '/images/regenerated_image_1791756005244.png',
-              order: 4
-            }, { merge: true });
-            console.log('Seeded freefire_cs_headshot');
-          }
-        } catch (e) {
-          // Ignore
-        }
-
         const modesSnap = await getDocs(collection(db, 'gameModes'));
         if (modesSnap.empty) {
           const batch = writeBatch(db);
@@ -374,6 +369,7 @@ export default function App() {
               batch.set(doc(db, 'gameModes', modeId), {
                 ...mode,
                 gameId,
+                isActive: true,
                 order: index
               });
             });
@@ -499,12 +495,16 @@ export default function App() {
               }
 
               const updatedUser = { id: userDoc.id, ...data, isAdmin: isUserAdmin } as User;
-              setUser(updatedUser);
+              const serializedUser = JSON.stringify(updatedUser);
+              if (serializedUser !== lastUserSnapshotRef.current) {
+                lastUserSnapshotRef.current = serializedUser;
+                setUser(updatedUser);
+                try {
+                  localStorage.setItem('smart_battle_cached_user', serializedUser);
+                } catch {}
+              }
               setIsLoggedIn(true);
               setLoading(false);
-              try {
-                localStorage.setItem('smart_battle_cached_user', JSON.stringify(updatedUser));
-              } catch {}
 
               // Process referral rewards if eligible
               if (data.referredBy && !data.referralClaimed) {
@@ -617,12 +617,13 @@ export default function App() {
     };
   }, []);
 
-  const handleLogin = () => {
+  const handleLogin = useCallback(() => {
     navigate('/home', { replace: true });
-  };
+  }, [navigate]);
 
-  const handleLogout = async (reason = 'User initiated logout') => {
+  const handleLogout = useCallback(async (reason = 'User initiated logout') => {
     AuthLogger.logout(reason, auth.currentUser?.uid);
+    lastUserSnapshotRef.current = '';
     try {
       localStorage.removeItem('smart_battle_cached_user');
       await auth.signOut();
@@ -633,9 +634,9 @@ export default function App() {
       setUser(null);
       navigate('/login', { replace: true });
     }
-  };
+  }, [navigate]);
 
-  const handlePageChange = (page: Page, id?: string) => {
+  const handlePageChange = useCallback((page: Page, id?: string) => {
     let path = pageToPath[page];
     if (id) {
       if (page === Page.TOURNAMENTS) path = `${path}/${id}`;
@@ -647,11 +648,11 @@ export default function App() {
       else if (page === Page.GAME_MODES) path = `${path}/${id}`;
     }
     navigate(path);
-  };
+  }, [navigate]);
 
-  const handleJoinSuccess = (matchId: string) => {
-    setJoinedMatchIds(prev => [...prev, matchId]);
-  };
+  const handleJoinSuccess = useCallback((matchId: string) => {
+    setJoinedMatchIds(prev => (prev.includes(matchId) ? prev : [...prev, matchId]));
+  }, []);
 
   const processReferralReward = async (currentUser: any, uid: string) => {
     if (!currentUser.referredBy || currentUser.referralClaimed || isProcessingReferralRef.current) return;
@@ -781,222 +782,189 @@ export default function App() {
     }
   }
 
-  // Protected route wrapper
-  const ProtectedRoute = ({ children }: { children: React.ReactNode }) => {
-    // 1. While initial session is being restored/verified from storage, never redirect to login
-    if (loading) {
-      return (
-        <div className="min-h-screen bg-[#07152b] flex flex-col items-center justify-center p-6 text-white select-none">
-          <div className="w-8 h-8 border-2 border-cyan-400 border-t-transparent rounded-full animate-spin" />
-          <p className="mt-4 text-[10px] font-black uppercase tracking-widest text-slate-400">Verifying session...</p>
-        </div>
-      );
-    }
-    // 2. Only if fully checked and user is not logged in, redirect to login
-    if (!isLoggedIn) {
-      return <Navigate to="/login" replace />;
-    }
-    // 3. User is logged in, but Firestore profile is streaming
-    if (!user) {
-      return (
-        <div className="flex flex-col items-center justify-center pt-24">
-          <div className="w-8 h-8 border-2 border-primary border-t-transparent rounded-full animate-spin" />
-          <p className="mt-4 text-[10px] font-black uppercase tracking-widest text-neutral-500">Loading profile...</p>
-        </div>
-      );
-    }
-    return <>{children}</>;
-  };
-
   // Pages that display header/nav
   const showChrome = isLoggedIn && !['/login', '/signup'].includes(location.pathname);
   const showHeader = showChrome && !['/home', '/tournaments', '/match/', '/match-details/', '/wallet/add', '/wallet/withdraw', '/admin', '/referral', '/profile/details', '/profile/stats', '/game-modes', '/profile'].some(p => location.pathname.startsWith(p));
   const showNav = showChrome && !['/match/', '/match-details/', '/admin/match/'].some(p => location.pathname.startsWith(p));
 
   return (
-    <div className="min-h-screen bg-background relative selection:bg-primary/20">
-      <ScrollToTop />
-      {user?.isBanned && (
-        <div className="bg-red-600 text-white px-4 py-3 text-center text-[11px] font-black uppercase tracking-wider sticky top-0 z-50 flex items-center justify-center gap-2 shadow-xl backdrop-blur-md border-b border-red-700">
-          <span>⚠️ ACCOUNT RESTRICTED: {user.banReason ? `Reason: ${user.banReason}` : 'Account suspended for rule violations'}. Match joining and wallet withdrawals are disabled.</span>
-        </div>
-      )}
-      <GlobalNotificationListener 
-        user={user} 
-        joinedMatchIds={joinedMatchIds} 
-        onPageChange={handlePageChange} 
-      />
-      {showHeader && <Header user={user!} onPageChange={handlePageChange} />}
-      
-      <main className="mx-auto max-w-lg min-h-screen bg-background overflow-x-hidden">
-        <AnimatePresence mode="wait">
-          <motion.div
-            key={location.pathname.split('/')[1]} // Transition based on base path
-            initial={{ opacity: 0, x: 10 }}
-            animate={{ opacity: 1, x: 0 }}
-            exit={{ opacity: 0, x: -10 }}
-            transition={{ duration: 0.2 }}
-            className="w-full"
-          >
-            <Routes location={location}>
-              <Route path="/" element={<Navigate to="/home" replace />} />
-              <Route path="/login" element={isLoggedIn ? <Navigate to="/home" replace /> : <Auth onLogin={handleLogin} />} />
-              <Route path="/signup" element={isLoggedIn ? <Navigate to="/home" replace /> : <Auth onLogin={handleLogin} />} />
-              
-              <Route path="/home" element={
-                <ProtectedRoute>
-                  <Home user={user} onPageChange={handlePageChange} joinedMatchIds={joinedMatchIds} />
-                </ProtectedRoute>
-              } />
-
-              <Route path="/game-modes/:gameId" element={
-                <ProtectedRoute>
-                  <GameModes onPageChange={handlePageChange} />
-                </ProtectedRoute>
-              } />
-              
-              <Route path="/tournaments" element={
-                <ProtectedRoute>
-                  <Tournaments onPageChange={handlePageChange} joinedMatchIds={joinedMatchIds} />
-                </ProtectedRoute>
-              } />
-              
-              <Route path="/tournaments/:gameId" element={
-                <ProtectedRoute>
-                  <Tournaments onPageChange={handlePageChange} joinedMatchIds={joinedMatchIds} />
-                </ProtectedRoute>
-              } />
-
-              <Route path="/match-details/:id" element={
-                <ProtectedRoute>
-                  <MatchDetails 
-                    user={user!}
-                    onPageChange={handlePageChange} 
-                    joinedMatchIds={joinedMatchIds}
-                  />
-                </ProtectedRoute>
-              } />
-
-              <Route path="/match/:id" element={
-                <ProtectedRoute>
-                  <JoinMatch 
-                    user={user!}
-                    onPageChange={handlePageChange} 
-                    joinedMatchIds={joinedMatchIds}
-                    onJoinSuccess={handleJoinSuccess}
-                  />
-                </ProtectedRoute>
-              } />
-
-              <Route path="/wallet" element={
-                <ProtectedRoute>
-                  <WalletPage user={user} onPageChange={handlePageChange} />
-                </ProtectedRoute>
-              } />
-
-              <Route path="/wallet/add" element={
-                <ProtectedRoute>
-                  <AddMoney onPageChange={handlePageChange} />
-                </ProtectedRoute>
-              } />
-
-              <Route path="/wallet/withdraw" element={
-                <ProtectedRoute>
-                  <Withdraw user={user} onPageChange={handlePageChange} />
-                </ProtectedRoute>
-              } />
-
-              <Route path="/profile" element={
-                <ProtectedRoute>
-                  <ProfilePage user={user} onPageChange={handlePageChange} onLogout={() => handleLogout('User clicked logout in Profile')} />
-                </ProtectedRoute>
-              } />
-
-              <Route path="/profile/details" element={
-                <ProtectedRoute>
-                  <ProfileDetails user={user!} onPageChange={handlePageChange} />
-                </ProtectedRoute>
-              } />
-
-              <Route path="/profile/stats" element={
-                <ProtectedRoute>
-                  <GameStats user={user!} onPageChange={handlePageChange} />
-                </ProtectedRoute>
-              } />
-
-              <Route path="/referral" element={
-                <ProtectedRoute>
-                  <ReferralPage user={user!} onPageChange={handlePageChange} />
-                </ProtectedRoute>
-              } />
-
-              <Route path="/admin" element={
-                <ProtectedRoute>
-                  <AdminPage onPageChange={handlePageChange} />
-                </ProtectedRoute>
-              } />
-
-              <Route path="/admin/user/:id" element={
-                <ProtectedRoute>
-                  <AdminUserDetail onPageChange={handlePageChange} />
-                </ProtectedRoute>
-              } />
-
-              <Route path="/admin/match/edit/:id" element={
-                <ProtectedRoute>
-                  <AdminEditMatch onPageChange={handlePageChange} />
-                </ProtectedRoute>
-              } />
-
-              <Route path="/admin/match/create" element={
-                <ProtectedRoute>
-                  <AdminCreateMatch onPageChange={handlePageChange} />
-                </ProtectedRoute>
-              } />
-
-              <Route path="/admin/match/create/:duplicateId" element={
-                <ProtectedRoute>
-                  <AdminCreateMatch onPageChange={handlePageChange} />
-                </ProtectedRoute>
-              } />
-
-              <Route path="/admin/modes" element={
-                <ProtectedRoute>
-                  <AdminModes onPageChange={handlePageChange} />
-                </ProtectedRoute>
-              } />
-
-              <Route path="/leaderboard" element={
-                <ProtectedRoute>
-                  <Leaderboard />
-                </ProtectedRoute>
-              } />
-
-              <Route path="/host" element={
-                <ProtectedRoute>
-                  <HostDashboard user={user!} onPageChange={handlePageChange} />
-                </ProtectedRoute>
-              } />
-
-              <Route path="*" element={<Navigate to="/home" replace />} />
-            </Routes>
-          </motion.div>
-        </AnimatePresence>
-      </main>
-
-      {showNav && (
-        <BottomNav 
-          currentPage={currentPage} 
+    <AppDataProvider enabled={isLoggedIn}>
+      <div className="min-h-screen bg-background relative selection:bg-primary/20">
+        <ScrollToTop />
+        {user?.isBanned && (
+          <div className="bg-red-600 text-white px-4 py-3 text-center text-[11px] font-black uppercase tracking-wider sticky top-0 z-50 flex items-center justify-center gap-2 shadow-xl border-b border-red-700">
+            <span>⚠️ ACCOUNT RESTRICTED: {user.banReason ? `Reason: ${user.banReason}` : 'Account suspended for rule violations'}. Match joining and wallet withdrawals are disabled.</span>
+          </div>
+        )}
+        <GlobalNotificationListener 
+          user={user} 
+          joinedMatchIds={joinedMatchIds} 
           onPageChange={handlePageChange} 
-          user={user}
         />
-      )}
-      
-      {/* Global Background Glow */}
-      <div className="fixed top-0 left-1/2 -translate-x-1/2 w-full max-w-lg h-full pointer-events-none -z-10 overflow-hidden">
-        <div className="absolute top-[-10%] left-[-20%] w-[80%] h-[40%] bg-primary/10 blur-[120px] rounded-full" />
-        <div className="absolute bottom-[-10%] right-[-20%] w-[80%] h-[40%] bg-secondary/10 blur-[120px] rounded-full" />
+        {showHeader && <Header user={user!} onPageChange={handlePageChange} />}
+        
+        <main className="mx-auto max-w-lg min-h-screen bg-background overflow-x-hidden">
+          <Routes>
+            <Route path="/" element={<Navigate to="/home" replace />} />
+            <Route path="/login" element={isLoggedIn ? <Navigate to="/home" replace /> : <Auth onLogin={handleLogin} />} />
+            <Route path="/signup" element={isLoggedIn ? <Navigate to="/home" replace /> : <Auth onLogin={handleLogin} />} />
+            
+            <Route path="/home" element={
+              <ProtectedRoute loading={loading} isLoggedIn={isLoggedIn} user={user}>
+                <Home user={user!} onPageChange={handlePageChange} joinedMatchIds={joinedMatchIds} />
+              </ProtectedRoute>
+            } />
+
+            <Route path="/game-modes/:gameId" element={
+              <ProtectedRoute loading={loading} isLoggedIn={isLoggedIn} user={user}>
+                <GameModes onPageChange={handlePageChange} />
+              </ProtectedRoute>
+            } />
+            
+            <Route path="/tournaments" element={
+              <ProtectedRoute loading={loading} isLoggedIn={isLoggedIn} user={user}>
+                <Tournaments onPageChange={handlePageChange} joinedMatchIds={joinedMatchIds} />
+              </ProtectedRoute>
+            } />
+            
+            <Route path="/tournaments/:gameId" element={
+              <ProtectedRoute loading={loading} isLoggedIn={isLoggedIn} user={user}>
+                <Tournaments onPageChange={handlePageChange} joinedMatchIds={joinedMatchIds} />
+              </ProtectedRoute>
+            } />
+
+            <Route path="/match-details/:id" element={
+              <ProtectedRoute loading={loading} isLoggedIn={isLoggedIn} user={user}>
+                <MatchDetails 
+                  user={user!}
+                  onPageChange={handlePageChange} 
+                  joinedMatchIds={joinedMatchIds}
+                />
+              </ProtectedRoute>
+            } />
+
+            <Route path="/match/:id" element={
+              <ProtectedRoute loading={loading} isLoggedIn={isLoggedIn} user={user}>
+                <JoinMatch 
+                  user={user!}
+                  onPageChange={handlePageChange} 
+                  joinedMatchIds={joinedMatchIds}
+                  onJoinSuccess={handleJoinSuccess}
+                />
+              </ProtectedRoute>
+            } />
+
+            <Route path="/wallet" element={
+              <ProtectedRoute loading={loading} isLoggedIn={isLoggedIn} user={user}>
+                <WalletPage user={user} onPageChange={handlePageChange} />
+              </ProtectedRoute>
+            } />
+
+            <Route path="/wallet/add" element={
+              <ProtectedRoute loading={loading} isLoggedIn={isLoggedIn} user={user}>
+                <AddMoney onPageChange={handlePageChange} />
+              </ProtectedRoute>
+            } />
+
+            <Route path="/wallet/withdraw" element={
+              <ProtectedRoute loading={loading} isLoggedIn={isLoggedIn} user={user}>
+                <Withdraw user={user} onPageChange={handlePageChange} />
+              </ProtectedRoute>
+            } />
+
+            <Route path="/profile" element={
+              <ProtectedRoute loading={loading} isLoggedIn={isLoggedIn} user={user}>
+                <ProfilePage user={user} onPageChange={handlePageChange} onLogout={() => handleLogout('User clicked logout in Profile')} />
+              </ProtectedRoute>
+            } />
+
+            <Route path="/profile/details" element={
+              <ProtectedRoute loading={loading} isLoggedIn={isLoggedIn} user={user}>
+                <ProfileDetails user={user!} onPageChange={handlePageChange} />
+              </ProtectedRoute>
+            } />
+
+            <Route path="/profile/stats" element={
+              <ProtectedRoute loading={loading} isLoggedIn={isLoggedIn} user={user}>
+                <GameStats user={user!} onPageChange={handlePageChange} />
+              </ProtectedRoute>
+            } />
+
+            <Route path="/referral" element={
+              <ProtectedRoute loading={loading} isLoggedIn={isLoggedIn} user={user}>
+                <ReferralPage user={user!} onPageChange={handlePageChange} />
+              </ProtectedRoute>
+            } />
+
+            <Route path="/admin" element={
+              <ProtectedRoute loading={loading} isLoggedIn={isLoggedIn} user={user}>
+                <AdminPage onPageChange={handlePageChange} />
+              </ProtectedRoute>
+            } />
+
+            <Route path="/admin/user/:id" element={
+              <ProtectedRoute loading={loading} isLoggedIn={isLoggedIn} user={user}>
+                <AdminUserDetail onPageChange={handlePageChange} />
+              </ProtectedRoute>
+            } />
+
+            <Route path="/admin/match/edit/:id" element={
+              <ProtectedRoute loading={loading} isLoggedIn={isLoggedIn} user={user}>
+                <AdminEditMatch onPageChange={handlePageChange} />
+              </ProtectedRoute>
+            } />
+
+            <Route path="/admin/match/create" element={
+              <ProtectedRoute loading={loading} isLoggedIn={isLoggedIn} user={user}>
+                <AdminCreateMatch onPageChange={handlePageChange} />
+              </ProtectedRoute>
+            } />
+
+            <Route path="/admin/match/create/:duplicateId" element={
+              <ProtectedRoute loading={loading} isLoggedIn={isLoggedIn} user={user}>
+                <AdminCreateMatch onPageChange={handlePageChange} />
+              </ProtectedRoute>
+            } />
+
+            <Route path="/admin/modes" element={
+              <ProtectedRoute loading={loading} isLoggedIn={isLoggedIn} user={user}>
+                <AdminModes onPageChange={handlePageChange} />
+              </ProtectedRoute>
+            } />
+
+            <Route path="/leaderboard" element={
+              <ProtectedRoute loading={loading} isLoggedIn={isLoggedIn} user={user}>
+                <Leaderboard />
+              </ProtectedRoute>
+            } />
+
+            <Route path="/host" element={
+              <ProtectedRoute loading={loading} isLoggedIn={isLoggedIn} user={user}>
+                <HostDashboard user={user!} onPageChange={handlePageChange} />
+              </ProtectedRoute>
+            } />
+
+            <Route path="*" element={<Navigate to="/home" replace />} />
+          </Routes>
+        </main>
+
+        {showNav && (
+          <BottomNav 
+            currentPage={currentPage} 
+            onPageChange={handlePageChange} 
+            user={user}
+          />
+        )}
+        
+        {/* Lightweight GPU-friendly Background Glow */}
+        <div
+          className="fixed top-0 left-1/2 -translate-x-1/2 w-full max-w-lg h-full pointer-events-none -z-10 overflow-hidden"
+          style={{
+            background:
+              'radial-gradient(circle at 15% 10%, rgba(124, 58, 237, 0.08), transparent 45%), radial-gradient(circle at 85% 90%, rgba(16, 185, 129, 0.08), transparent 45%)'
+          }}
+        />
       </div>
-    </div>
+    </AppDataProvider>
   );
 }

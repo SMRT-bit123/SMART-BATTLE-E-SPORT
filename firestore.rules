@@ -40,7 +40,36 @@ service cloud.firestore {
              data.id is string && data.id.size() <= 100 &&
              data.gameId is string && data.gameId.size() <= 50 &&
              data.title is string && data.title.size() <= 100 &&
-             data.image is string && data.image.size() <= 2500;
+             data.image is string && data.image.size() <= 2500 &&
+             (!('isActive' in data) || data.isActive is bool);
+    }
+
+    function hasActiveHostAssignment() {
+      return isSignedIn() && !isBannedUser() &&
+        exists(/databases/$(database)/documents/hosts/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/hosts/$(request.auth.uid)).data.get('assignmentStatus', '') == 'active';
+    }
+
+    function isHostAssignedModeActive(hostData) {
+      return hostData.get('modeDocId', '') != '' &&
+        exists(/databases/$(database)/documents/gameModes/$(hostData.modeDocId)) &&
+        get(/databases/$(database)/documents/gameModes/$(hostData.modeDocId)).data.get('isActive', true) != false;
+    }
+
+    function hostCanManageMatch(hostData, matchData) {
+      return hostData.get('modeId', '') != '' && (
+        matchData.get('modeId', '').lower() == hostData.modeId.lower() ||
+        matchData.get('modeId', '').lower() == hostData.get('modeDocId', '').lower() ||
+        matchData.get('category', '').lower() == hostData.modeId.lower() ||
+        matchData.get('category', '').lower() == hostData.get('modeDocId', '').lower() ||
+        (matchData.get('modeId', '') == '' && matchData.get('section', '').lower() == hostData.get('modeTitle', '').lower())
+      );
+    }
+
+    function isHostAuthorizedForMatch(matchData) {
+      return hasActiveHostAssignment() &&
+        isHostAssignedModeActive(get(/databases/$(database)/documents/hosts/$(request.auth.uid)).data) &&
+        hostCanManageMatch(get(/databases/$(database)/documents/hosts/$(request.auth.uid)).data, matchData);
     }
 
     // --- Specific Collection Rules ---
@@ -59,11 +88,13 @@ service cloud.firestore {
                data.username is string && data.username.size() <= 100 &&
                data.email is string && data.email.size() <= 200 &&
                data.wallet is map &&
-               // Security: New players MUST start with 0 coins
+               // Security: New players MUST start with 0 coins and non-privileged role
                data.wallet.get('deposit', 0) == 0 &&
                data.wallet.get('winnings', 0) == 0 &&
                data.wallet.get('bonus', 0) == 0 &&
-               data.get('isBanned', false) == false;
+               data.get('isBanned', false) == false &&
+               data.get('isAdmin', false) == false &&
+               data.get('isHost', false) == false;
       }
 
       function isValidUserWalletUpdate(prevWallet, nextWallet) {
@@ -81,8 +112,11 @@ service cloud.firestore {
         isAdmin() || (
           // Banned users cannot update their profile
           !isBannedUser() &&
-          // Cannot modify administrative, ban status, or role fields
-          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['isAdmin', 'isBanned', 'banReason', 'bannedAt', 'bannedBy']) &&
+          // Cannot modify administrative, ban status, or host role fields
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+            'isAdmin', 'isBanned', 'banReason', 'bannedAt', 'bannedBy',
+            'isHost', 'hostId', 'hostModeId', 'hostModeDocId', 'hostModeTitle', 'hostMatchId', 'hostCategories'
+          ]) &&
           request.resource.data.diff(resource.data).affectedKeys().hasOnly(['username', 'phone', 'wallet', 'stats', 'isKycVerified', 'referralClaimed', 'deviceId', 'ign', 'gameIGNs']) &&
           isValidUserWalletUpdate(resource.data.wallet, request.resource.data.wallet)
         )
@@ -107,22 +141,30 @@ service cloud.firestore {
       allow create: if isAdmin();
       allow delete: if isAdmin();
       allow update: if isSignedIn() && !isBannedUser() && (
-        isAdmin() || 
-        (request.resource.data.diff(resource.data).affectedKeys().hasAny(['players', 'playersCount'])) ||
-        (request.resource.data.diff(resource.data).affectedKeys().hasAny(['roomId', 'roomPassword', 'roomReleaseTime', 'status', 'updatedAt']))
+        isAdmin() ||
+        // Players joining a match may only update players and playersCount
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['players', 'playersCount']) ||
+        // Active hosts may ONLY update room credentials on non-completed matches in their assigned active mode (cannot mark completed)
+        (
+          resource.data.get('status', '') != 'completed' &&
+          request.resource.data.get('status', '') != 'completed' &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['roomId', 'roomPassword', 'roomReleaseTime', 'status', 'updatedAt']) &&
+          isHostAuthorizedForMatch(resource.data)
+        )
       );
     }
 
-    // Hosts: Host account permissions and assignments
+    // Hosts: Mode-based host account permissions and assignments
     match /hosts/{hostId} {
-      allow read, get, list: if isSignedIn();
+      allow get: if isSignedIn() && (isOwner(hostId) || isAdmin());
+      allow list: if isAdmin();
       allow write: if isAdmin();
     }
 
     // Host Logs: Audit trail for host actions (Immutable)
     match /hostLogs/{logId} {
       allow read, list, get: if isAdmin();
-      allow create: if isSignedIn();
+      allow create: if isAdmin() || (hasActiveHostAssignment() && request.resource.data.hostId == request.auth.uid);
       allow update, delete: if false;
     }
 
@@ -169,16 +211,25 @@ service cloud.firestore {
       allow write: if isAdmin();
     }
 
-    // Match Results: Declared winners and scores
+    // Match Results: Declared winners and scores (Admin-only write)
     match /matchResults/{matchId} {
       allow read, list, get: if true;
       allow write: if isAdmin();
     }
 
-    // Pending Results: Host result declarations awaiting admin approval
+    // Pending Results: Host result declarations awaiting admin approval (Hosts cannot self-approve)
     match /pendingResults/{matchId} {
-      allow read, list, get: if isSignedIn();
-      allow write: if isAdmin();
+      allow get: if isAdmin() || (hasActiveHostAssignment() && (resource == null || resource.data.submittedByHostId == request.auth.uid));
+      allow list: if isAdmin();
+      allow create, update: if isAdmin() || (
+        hasActiveHostAssignment() &&
+        request.resource.data.submittedByHostId == request.auth.uid &&
+        request.resource.data.status == 'pending_review' &&
+        exists(/databases/$(database)/documents/matches/$(matchId)) &&
+        get(/databases/$(database)/documents/matches/$(matchId)).data.get('status', '') != 'completed' &&
+        isHostAuthorizedForMatch(get(/databases/$(database)/documents/matches/$(matchId)).data)
+      );
+      allow delete: if isAdmin();
     }
 
     // Payment Settings: Gateway configurations

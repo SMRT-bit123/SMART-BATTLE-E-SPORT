@@ -140,9 +140,59 @@
         "subtitle": { "type": "string" },
         "image": { "type": "string" },
         "category": { "type": "string" },
-        "order": { "type": "number" }
+        "order": { "type": "number" },
+        "isActive": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "gameId", "title", "image"]
+    },
+    "HostAssignment": {
+      "title": "Host Assignment",
+      "description": "Mode-based host permission assignment",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "hostUserId": { "type": "string" },
+        "modeId": { "type": "string" },
+        "modeDocId": { "type": "string" },
+        "modeTitle": { "type": "string" },
+        "gameId": { "type": "string" },
+        "assignmentStatus": { "type": "string", "enum": ["active", "removed"] },
+        "status": { "type": "string", "enum": ["active", "inactive"] },
+        "revocationReason": { "type": "string" },
+        "assignedByAdminId": { "type": "string" },
+        "assignedAt": { "type": "string", "format": "date-time" },
+        "removedByAdminId": { "type": "string" },
+        "removedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["hostUserId", "modeId", "assignmentStatus"]
+    },
+    "PendingResult": {
+      "title": "Pending Result",
+      "description": "Host-submitted match scorecard awaiting admin review",
+      "type": "object",
+      "properties": {
+        "matchId": { "type": "string" },
+        "matchTitle": { "type": "string" },
+        "submittedByHostId": { "type": "string" },
+        "status": { "type": "string", "enum": ["pending_review", "approved", "rejected"] },
+        "results": { "type": "array" },
+        "proofScreenshotUrl": { "type": "string" }
+      },
+      "required": ["matchId", "submittedByHostId", "status", "results"]
+    },
+    "HostLog": {
+      "title": "Host Log",
+      "description": "Immutable audit trail for host assignments, revocations, room updates, and result submissions",
+      "type": "object",
+      "properties": {
+        "hostId": { "type": "string" },
+        "action": { "type": "string" },
+        "modeId": { "type": "string" },
+        "matchId": { "type": "string" },
+        "timestamp": { "type": "string", "format": "date-time" }
+      },
+      "required": ["hostId", "action"]
     },
     "PaymentGateway": {
       "title": "Payment Gateway",

@@ -1,9 +1,10 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { Bell, X, Key, Trophy, Gift, ShieldCheck, Zap, Wallet, ChevronRight, CheckCircle2, Smartphone } from 'lucide-react';
+import { Bell, X, Key, Trophy, Gift, ShieldCheck, Wallet, ChevronRight, Smartphone } from 'lucide-react';
 import { db } from '../lib/firebase';
-import { collection, onSnapshot, query, orderBy, limit, doc, updateDoc, arrayUnion } from 'firebase/firestore';
+import { doc, updateDoc, arrayUnion } from 'firebase/firestore';
 import { Page, AppNotification, User } from '../types';
+import { useAppData } from '../context/AppDataContext';
 import { 
   registerNotificationServiceWorker, 
   requestMobileNotificationPermission, 
@@ -23,6 +24,7 @@ export default function GlobalNotificationListener({
   onPageChange,
   onOpenNotificationsModal
 }: GlobalNotificationListenerProps) {
+  const { notifications, notificationsLoaded } = useAppData();
   const [activePopup, setActivePopup] = useState<AppNotification | null>(null);
   const [showPermissionBanner, setShowPermissionBanner] = useState(false);
   const [isRequestingPermission, setIsRequestingPermission] = useState(false);
@@ -30,6 +32,16 @@ export default function GlobalNotificationListener({
   const seenNotifIds = useRef<Set<string>>(new Set());
   const initialLoadDone = useRef<boolean>(false);
   const audioContextRef = useRef<AudioContext | null>(null);
+  const joinedMatchIdsRef = useRef<string[]>(joinedMatchIds);
+  const userIdRef = useRef<string | undefined>(user?.id);
+
+  useEffect(() => {
+    joinedMatchIdsRef.current = joinedMatchIds;
+  }, [joinedMatchIds]);
+
+  useEffect(() => {
+    userIdRef.current = user?.id;
+  }, [user?.id]);
 
   // Initialize Service Worker & check permission on mount
   useEffect(() => {
@@ -116,65 +128,49 @@ export default function GlobalNotificationListener({
     }
   }, [user?.id, user?.fcmEnabled, user?.notificationsEnabled]);
 
-  // Listen to Firestore notifications in real-time
+  // React to new notifications from the single shared AppDataContext stream (zero listener churn)
   useEffect(() => {
-    const q = query(
-      collection(db, 'notifications'),
-      orderBy('createdAt', 'desc'),
-      limit(10)
-    );
+    if (!notificationsLoaded) return;
 
-    const unsub = onSnapshot(q, (snapshot) => {
-      if (!initialLoadDone.current) {
-        // Populate initial existing IDs so we don't spam on initial load
-        snapshot.docs.forEach((d) => seenNotifIds.current.add(d.id));
-        initialLoadDone.current = true;
-        return;
+    if (!initialLoadDone.current) {
+      notifications.forEach((n) => {
+        if (n.id) seenNotifIds.current.add(n.id);
+      });
+      initialLoadDone.current = true;
+      return;
+    }
+
+    for (const data of notifications) {
+      const notifId = data.id;
+      if (!notifId || seenNotifIds.current.has(notifId)) continue;
+      seenNotifIds.current.add(notifId);
+
+      // Audience check
+      let isForUser = true;
+      if (data.audience === 'match' && data.targetMatchId) {
+        isForUser = joinedMatchIdsRef.current.includes(data.targetMatchId);
+      } else if (data.audience === 'user' && data.targetUserId) {
+        isForUser = userIdRef.current === data.targetUserId;
       }
 
-      snapshot.docChanges().forEach((change) => {
-        if (change.type === 'added') {
-          const notifId = change.doc.id;
-          if (seenNotifIds.current.has(notifId)) return;
-          seenNotifIds.current.add(notifId);
+      if (isForUser) {
+        setActivePopup(data);
+        playAlertSound();
 
-          const data = { id: notifId, ...change.doc.data() } as AppNotification;
+        triggerMobileStatusBarNotification(data.title, data.message, {
+          tag: data.id || 'khel-galli-alert',
+          targetMatchId: data.targetMatchId,
+          actionPage: data.actionPage,
+          icon: '/icon.svg',
+          badge: '/icon.svg'
+        });
 
-          // Audience check
-          let isForUser = true;
-          if (data.audience === 'match' && data.targetMatchId) {
-            isForUser = joinedMatchIds.includes(data.targetMatchId);
-          } else if (data.audience === 'user' && data.targetUserId) {
-            isForUser = user?.id === data.targetUserId;
-          }
-
-          if (isForUser) {
-            // 1. In-app floating popup
-            setActivePopup(data);
-            playAlertSound();
-
-            // 2. TRIGGER NATIVE MOBILE STATUS BAR NOTIFICATION
-            triggerMobileStatusBarNotification(data.title, data.message, {
-              tag: data.id || 'khel-galli-alert',
-              targetMatchId: data.targetMatchId,
-              actionPage: data.actionPage,
-              icon: '/icon.svg',
-              badge: '/icon.svg'
-            });
-
-            // Auto dismiss in-app popup after 6.5s
-            setTimeout(() => {
-              setActivePopup((curr) => (curr?.id === notifId ? null : curr));
-            }, 6500);
-          }
-        }
-      });
-    }, (err) => {
-      console.warn('Realtime notifications listener notice:', err);
-    });
-
-    return () => unsub();
-  }, [user?.id, JSON.stringify(joinedMatchIds)]);
+        setTimeout(() => {
+          setActivePopup((curr) => (curr?.id === notifId ? null : curr));
+        }, 6500);
+      }
+    }
+  }, [notifications, notificationsLoaded]);
 
   const handleEnablePermission = async () => {
     setIsRequestingPermission(true);

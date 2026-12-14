@@ -1,8 +1,7 @@
-import React, { useState, useEffect } from 'react';
-import { Coins, Bell } from 'lucide-react';
+import React from 'react';
+import { Bell } from 'lucide-react';
 import { Page, User } from '../types';
-import { db } from '../lib/firebase';
-import { collection, onSnapshot, query, limit } from 'firebase/firestore';
+import { useAppData } from '../context/AppDataContext';
 
 interface HomeHeaderProps {
   user: User;
@@ -10,32 +9,11 @@ interface HomeHeaderProps {
   onOpenNotifications?: () => void;
 }
 
-export default function HomeHeader({ user, onPageChange, onOpenNotifications }: HomeHeaderProps) {
+const HomeHeader = React.memo(function HomeHeader({ user, onPageChange, onOpenNotifications }: HomeHeaderProps) {
   const displayName = user?.username || 'SMART BATTLE';
   const totalBalance = (user?.wallet?.deposit || 0) + (user?.wallet?.winnings || 0) + (user?.wallet?.bonus || 0);
-  const [unreadCount, setUnreadCount] = useState(0);
-
-  useEffect(() => {
-    const q = query(collection(db, 'notifications'), limit(15));
-    const unsub = onSnapshot(q, (snapshot) => {
-      if (!user?.id) {
-        setUnreadCount(snapshot.size);
-        return;
-      }
-      let unread = 0;
-      snapshot.docs.forEach((doc) => {
-        const data = doc.data();
-        if (!data.readBy || !data.readBy.includes(user.id)) {
-          unread++;
-        }
-      });
-      setUnreadCount(unread);
-    }, (err) => {
-      // ignore
-    });
-
-    return () => unsub();
-  }, [user?.id]);
+  const { getUnreadNotificationCount } = useAppData();
+  const unreadCount = getUnreadNotificationCount(user?.id);
 
   return (
     <header className="px-4 sm:px-5 pt-3 pb-1">
@@ -98,4 +76,6 @@ export default function HomeHeader({ user, onPageChange, onOpenNotifications }: 
       </div>
     </header>
   );
-}
+});
+
+export default HomeHeader;

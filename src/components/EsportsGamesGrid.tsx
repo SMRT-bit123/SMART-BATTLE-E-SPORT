@@ -1,20 +1,11 @@
-import React, { useState, useEffect } from 'react';
-import { motion } from 'motion/react';
-import { Page, Tournament } from '../types';
-import { db, handleFirestoreError, OperationType } from '../lib/firebase';
-import { collection, query, orderBy, onSnapshot } from 'firebase/firestore';
+import React, { useState, useMemo } from 'react';
+import { GameMode, Page, Tournament } from '../types';
 import { Gamepad2, Sparkles, Loader2 } from 'lucide-react';
 import SafeImage from './SafeImage';
+import { useAppData } from '../context/AppDataContext';
+import { getCanonicalModeDocId, matchBelongsToMode } from '../utils/modeUtils';
 
-export interface GameMode {
-  id: string;
-  gameId: string;
-  title: string;
-  subtitle: string;
-  image: string;
-  category: string;
-  order: number;
-}
+export type { GameMode };
 
 interface EsportsGamesGridProps {
   matches: Tournament[];
@@ -64,102 +55,56 @@ const getModeImage = (mode: GameMode, index: number) => {
   return ORDERED_FALLBACK_IMAGES[index % ORDERED_FALLBACK_IMAGES.length];
 };
 
-export default function EsportsGamesGrid({ matches, onPageChange }: EsportsGamesGridProps) {
+const EsportsGamesGrid = React.memo(function EsportsGamesGrid({ matches, onPageChange }: EsportsGamesGridProps) {
   const [activeTab, setActiveTab] = useState<'all' | 'free' | 'headshot' | 'solo'>('all');
-  const [modes, setModes] = useState<GameMode[]>([]);
-  const [loading, setLoading] = useState(true);
-
-  // Fetch real dynamic game modes configured in Admin
-  useEffect(() => {
-    const q = query(collection(db, 'gameModes'), orderBy('order', 'asc'));
-    const unsubscribe = onSnapshot(
-      q,
-      (snapshot) => {
-        let fetchedModes = snapshot.docs.map((docSnap) => ({ ...docSnap.data() } as GameMode));
-        
-        // Exclude CS Squad completely
-        fetchedModes = fetchedModes.filter(
-          (m) =>
-            m.id !== 'cs_squad' &&
-            m.id !== 'freefire_cs_squad' &&
-            (m.title || '').trim().toUpperCase() !== 'CS SQUAD'
-        );
-
-        // Ensure Free Match exists
-        const hasFreeMatch = fetchedModes.some(
-          (m) =>
-            m.id === 'free_match' ||
-            m.id === 'freefire_free_match' ||
-            (m.title || '').toUpperCase().includes('FREE')
-        );
-        if (!hasFreeMatch) {
-          fetchedModes.splice(3, 0, {
-            id: 'free_match',
-            gameId: 'freefire',
-            title: 'FREE MATCH',
-            subtitle: 'Free Entry',
-            category: 'Free Match',
-            image: '/images/regenerated_image_1791756013539.png',
-            order: 3,
-          });
-        }
-
-        // Ensure CS Headshot exists
-        const hasCsHeadshot = fetchedModes.some(
-          (m) =>
-            m.id === 'cs_headshot' ||
-            m.id === 'freefire_cs_headshot' ||
-            (m.title || '').toUpperCase().includes('HEADSHOT')
-        );
-        if (!hasCsHeadshot) {
-          fetchedModes.splice(4, 0, {
-            id: 'cs_headshot',
-            gameId: 'freefire',
-            title: 'CS HEADSHOT',
-            subtitle: 'Only Headshot',
-            category: 'CS Headshot',
-            image: '/images/regenerated_image_1791756005244.png',
-            order: 4,
-          });
-        }
-
-        setModes(fetchedModes);
-        setLoading(false);
-      },
-      (error) => {
-        console.warn('Error listening to game modes on Home:', error);
-        handleFirestoreError(error, OperationType.LIST, 'gameModes');
-        setLoading(false);
-      }
-    );
-
-    return () => unsubscribe();
-  }, []);
+  const { activeGameModes: modes, modesLoaded } = useAppData();
+  const loading = !modesLoaded && modes.length === 0;
 
   // Filter modes dynamically based on active tab
-  const filteredModes = modes.filter((mode) => {
-    if (activeTab === 'all') return true;
+  const filteredModes = useMemo(() => {
+    return modes.filter((mode) => {
+      if (activeTab === 'all') return true;
 
-    const titleUpper = (mode.title || '').toUpperCase();
-    const subUpper = (mode.subtitle || '').toUpperCase();
-    const idUpper = (mode.id || '').toUpperCase();
+      const titleUpper = (mode.title || '').toUpperCase();
+      const subUpper = (mode.subtitle || '').toUpperCase();
+      const idUpper = (mode.id || '').toUpperCase();
 
-    if (activeTab === 'free') {
-      return titleUpper.includes('FREE') || subUpper.includes('FREE') || idUpper.includes('FREE');
+      if (activeTab === 'free') {
+        return titleUpper.includes('FREE') || subUpper.includes('FREE') || idUpper.includes('FREE');
+      }
+      if (activeTab === 'headshot') {
+        return titleUpper.includes('HEADSHOT') || subUpper.includes('HEADSHOT') || idUpper.includes('HEADSHOT');
+      }
+      if (activeTab === 'solo') {
+        return (
+          titleUpper.includes('SOLO') ||
+          titleUpper.includes('1V1') ||
+          subUpper.includes('SOLO') ||
+          subUpper.includes('1V1')
+        );
+      }
+      return true;
+    });
+  }, [modes, activeTab]);
+
+  // Precompute live match counts per mode so we don't re-filter on unrelated renders
+  const matchCountsByMode = useMemo(() => {
+    const counts: Record<string, number> = {};
+    const liveMatches = matches.filter(
+      (m) => m.status === 'upcoming' || m.status === 'active' || m.status === 'room_ready'
+    );
+    for (const mode of filteredModes) {
+      const key = getCanonicalModeDocId(mode);
+      let count = 0;
+      for (const m of liveMatches) {
+        if (matchBelongsToMode(m, mode.id, mode.title, mode.category || mode.subtitle)) {
+          count++;
+        }
+      }
+      counts[key] = count;
     }
-    if (activeTab === 'headshot') {
-      return titleUpper.includes('HEADSHOT') || subUpper.includes('HEADSHOT') || idUpper.includes('HEADSHOT');
-    }
-    if (activeTab === 'solo') {
-      return (
-        titleUpper.includes('SOLO') ||
-        titleUpper.includes('1V1') ||
-        subUpper.includes('SOLO') ||
-        subUpper.includes('1V1')
-      );
-    }
-    return true;
-  });
+    return counts;
+  }, [filteredModes, matches]);
 
   return (
     <section className="px-4 sm:px-5 mt-6 mb-6">
@@ -181,7 +126,7 @@ export default function EsportsGamesGrid({ matches, onPageChange }: EsportsGames
         <div className="w-full bg-[#0a152b] border border-[#1b2b4d] p-1 rounded-2xl flex items-center mb-4 select-none gap-1 overflow-x-auto no-scrollbar">
           <button
             onClick={() => setActiveTab('all')}
-            className={`flex-1 min-w-[70px] py-2 rounded-xl text-[9px] sm:text-[11px] font-black uppercase tracking-wider transition-all whitespace-nowrap text-center ${
+            className={`flex-1 min-w-[70px] py-2 rounded-xl text-[9px] sm:text-[11px] font-black uppercase tracking-wider transition-colors whitespace-nowrap text-center ${
               activeTab === 'all'
                 ? 'bg-[#1e3461] text-white shadow-sm'
                 : 'text-slate-400 hover:text-white'
@@ -191,7 +136,7 @@ export default function EsportsGamesGrid({ matches, onPageChange }: EsportsGames
           </button>
           <button
             onClick={() => setActiveTab('free')}
-            className={`flex-1 min-w-[85px] py-2 rounded-xl text-[9px] sm:text-[11px] font-black uppercase tracking-wider transition-all whitespace-nowrap text-center ${
+            className={`flex-1 min-w-[85px] py-2 rounded-xl text-[9px] sm:text-[11px] font-black uppercase tracking-wider transition-colors whitespace-nowrap text-center ${
               activeTab === 'free'
                 ? 'bg-emerald-600 text-white shadow-sm shadow-emerald-600/30'
                 : 'text-emerald-400 hover:text-emerald-300'
@@ -201,7 +146,7 @@ export default function EsportsGamesGrid({ matches, onPageChange }: EsportsGames
           </button>
           <button
             onClick={() => setActiveTab('headshot')}
-            className={`flex-1 min-w-[85px] py-2 rounded-xl text-[9px] sm:text-[11px] font-black uppercase tracking-wider transition-all whitespace-nowrap text-center ${
+            className={`flex-1 min-w-[85px] py-2 rounded-xl text-[9px] sm:text-[11px] font-black uppercase tracking-wider transition-colors whitespace-nowrap text-center ${
               activeTab === 'headshot'
                 ? 'bg-purple-600 text-white shadow-sm shadow-purple-600/30'
                 : 'text-purple-400 hover:text-purple-300'
@@ -211,7 +156,7 @@ export default function EsportsGamesGrid({ matches, onPageChange }: EsportsGames
           </button>
           <button
             onClick={() => setActiveTab('solo')}
-            className={`flex-1 min-w-[75px] py-2 rounded-xl text-[9px] sm:text-[11px] font-black uppercase tracking-wider transition-all whitespace-nowrap text-center ${
+            className={`flex-1 min-w-[75px] py-2 rounded-xl text-[9px] sm:text-[11px] font-black uppercase tracking-wider transition-colors whitespace-nowrap text-center ${
               activeTab === 'solo'
                 ? 'bg-white text-[#0f172a] shadow-md'
                 : 'text-slate-400 hover:text-white'
@@ -259,24 +204,14 @@ export default function EsportsGamesGrid({ matches, onPageChange }: EsportsGames
       ) : (
         <div className="grid grid-cols-3 gap-2.5 sm:gap-3">
           {filteredModes.map((mode, idx) => {
-            const activeMatchesCount = matches.filter(
-              (m) =>
-                m.status === 'upcoming' &&
-                (m.modeId === mode.id ||
-                  m.mode?.toLowerCase() === mode.title.toLowerCase() ||
-                  m.section?.toLowerCase() === (mode.category || mode.subtitle || '').toLowerCase())
-            ).length;
+            const cardKey = getCanonicalModeDocId(mode);
+            const activeMatchesCount = matchCountsByMode[cardKey] || 0;
 
             return (
-              <motion.div
-                key={mode.id}
-                initial={{ opacity: 0, y: 10 }}
-                animate={{ opacity: 1, y: 0 }}
-                transition={{ delay: idx * 0.04, duration: 0.25 }}
-                whileHover={{ scale: 1.03, transition: { duration: 0.15 } }}
-                whileTap={{ scale: 0.96 }}
+              <div
+                key={cardKey}
                 onClick={() => onPageChange(Page.TOURNAMENTS, `${mode.gameId || 'freefire'}?mode=${mode.id}`)}
-                className="group relative rounded-xl sm:rounded-2xl overflow-hidden border border-[#1b2f56] bg-[#091326] shadow-lg flex flex-col justify-end aspect-[1/1.2] cursor-pointer select-none"
+                className="group relative rounded-xl sm:rounded-2xl overflow-hidden border border-[#1b2f56] bg-[#091326] shadow-lg flex flex-col justify-end aspect-[1/1.2] cursor-pointer select-none active:scale-95 hover:scale-[1.02] transition-transform duration-150"
               >
                 {/* Background Character Graphic */}
                 <div className="absolute inset-0 w-full h-full overflow-hidden">
@@ -284,14 +219,16 @@ export default function EsportsGamesGrid({ matches, onPageChange }: EsportsGames
                     src={getModeImage(mode, idx)}
                     alt={mode.title}
                     className="w-full h-full"
-                    imgClassName="group-hover:scale-110 transition-transform duration-500 object-cover"
+                    imgClassName="group-hover:scale-105 transition-transform duration-300 object-cover"
+                    loading={idx < 6 ? 'eager' : 'lazy'}
+                    showLoader={false}
                   />
                   <div className="absolute inset-0 bg-gradient-to-t from-[#060e1e] via-[#060e1e]/40 to-transparent" />
                 </div>
 
-                {/* Match count badge if matches are live - Absolutely positioned top-left */}
+                {/* Match count badge if matches are live */}
                 {activeMatchesCount > 0 && (
-                  <div className="absolute top-1.5 left-1.5 z-20 px-1.5 py-0.5 bg-emerald-500/90 backdrop-blur-sm rounded-md text-[7px] font-black uppercase text-white shadow-sm">
+                  <div className="absolute top-1.5 left-1.5 z-20 px-1.5 py-0.5 bg-emerald-500/95 rounded-md text-[7px] font-black uppercase text-white shadow-sm">
                     {activeMatchesCount} Live
                   </div>
                 )}
@@ -302,11 +239,13 @@ export default function EsportsGamesGrid({ matches, onPageChange }: EsportsGames
                     {mode.title}
                   </span>
                 </div>
-              </motion.div>
+              </div>
             );
           })}
         </div>
       )}
     </section>
   );
-}
+});
+
+export default EsportsGamesGrid;

@@ -328,8 +328,8 @@ export default function ProfilePage({ user, onPageChange, onLogout }: ProfilePag
             <ChevronRight size={18} className="text-slate-700 group-hover:translate-x-0.5 transition-transform" />
           </button>
 
-          {/* Card: Host Dashboard (if player is a host) */}
-          {(user?.isHost || Boolean(user?.hostId)) && (
+          {/* Card: Host Dashboard (only when actively designated as host and not banned) */}
+          {user?.isHost === true && !user?.isBanned && (
             <button
               onClick={() => onPageChange(Page.HOST_DASHBOARD)}
               className="w-full bg-emerald-50 hover:bg-emerald-100/90 active:bg-emerald-200/90 rounded-xl sm:rounded-2xl px-4 py-3.5 flex items-center justify-between border border-emerald-300 shadow-xs group transition-all"
@@ -342,8 +342,8 @@ export default function ProfilePage({ user, onPageChange, onLogout }: ProfilePag
                   <span className="text-sm font-bold text-emerald-950 tracking-tight block">
                     Host Control Room
                   </span>
-                  <span className="text-[10px] font-semibold text-emerald-750 block">
-                    Manage Match, Room & Declare Results
+                  <span className="text-[10px] font-semibold text-emerald-700 block">
+                    {user?.hostModeTitle ? `Mode: ${user.hostModeTitle}` : 'Manage Match, Room & Declare Results'}
                   </span>
                 </div>
               </div>

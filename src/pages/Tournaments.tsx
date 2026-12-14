@@ -1,12 +1,12 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useState, useMemo } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { useParams, useSearchParams } from 'react-router-dom';
 import { ChevronLeft, Loader2, Gamepad, X, Trophy, Star, Plus } from 'lucide-react';
 import { Page, Tournament } from '../types';
-import { db, auth, handleFirestoreError, OperationType } from '../lib/firebase';
-import { collection, onSnapshot, query, where, orderBy } from 'firebase/firestore';
+import { db } from '../lib/firebase';
 import RulesModal from '../components/RulesModal';
 import SafeImage from '../components/SafeImage';
+import { useAppData } from '../context/AppDataContext';
 
 interface TournamentListProps {
   onPageChange: (page: Page, id?: string) => void;
@@ -79,9 +79,14 @@ export default function Tournaments({ onPageChange, joinedMatchIds }: Tournament
   const [searchParams] = useSearchParams();
   const selectedGameId = gameId;
   const selectedModeId = searchParams.get('mode');
-  const [tournaments, setTournaments] = useState<Tournament[]>([]);
-  const [gameModes, setGameModes] = useState<{ id: string; title: string; category?: string; subtitle?: string; gameId?: string }[]>([]);
-  const [loading, setLoading] = useState(true);
+  const { matches: allMatches, activeGameModes: gameModes, matchesLoaded } = useAppData();
+
+  const tournaments = useMemo(() => {
+    if (!selectedGameId) return allMatches;
+    return allMatches.filter((m) => (m.gameId || 'freefire') === selectedGameId);
+  }, [allMatches, selectedGameId]);
+
+  const loading = !matchesLoaded && tournaments.length === 0;
   const [selectedPrizeMatch, setSelectedPrizeMatch] = useState<Tournament | null>(null);
   const [selectedResultsMatch, setSelectedResultsMatch] = useState<Tournament | null>(null);
   const [selectedRulesMatch, setSelectedRulesMatch] = useState<Tournament | null>(null);
@@ -207,13 +212,14 @@ export default function Tournaments({ onPageChange, joinedMatchIds }: Tournament
     return 'BR FULL MAP CONTESTS';
   };
 
-  const filteredMatches = tournaments.filter(m => {
+  const filteredMatches = useMemo(() => tournaments.filter(m => {
     const status = m.status || 'upcoming';
-    // Handle legacy 'active' status
-    if (status === 'active' && activeTab === 'upcoming') return true;
+    // Treat legacy 'active' and host 'room_ready' as visible in 'upcoming' tab
+    const matchesStatus =
+      status === activeTab ||
+      ((status === 'active' || status === 'room_ready') && activeTab === 'upcoming');
 
-    // Status filter
-    if (status !== activeTab) return false;
+    if (!matchesStatus) return false;
 
     // Mode filter (if provided)
     if (selectedModeId) {
@@ -316,7 +322,7 @@ export default function Tournaments({ onPageChange, joinedMatchIds }: Tournament
     }
 
     return true;
-  });
+  }), [tournaments, activeTab, selectedModeId, gameModes]);
 
   useEffect(() => {
     if (selectedResultsMatch) {
@@ -342,53 +348,6 @@ export default function Tournaments({ onPageChange, joinedMatchIds }: Tournament
       setMatchResults(null);
     }
   }, [selectedResultsMatch]);
-
-  // Listen to gameModes collection for dynamic mode titles and icons
-  useEffect(() => {
-    const qModes = query(collection(db, 'gameModes'), orderBy('order', 'asc'));
-    const unsubModes = onSnapshot(
-      qModes,
-      (snapshot) => {
-        const modesData = snapshot.docs.map((docSnap) => ({
-          id: docSnap.id,
-          ...docSnap.data()
-        })) as { id: string; title: string; category?: string; subtitle?: string; gameId?: string }[];
-        setGameModes(modesData);
-      },
-      (error) => {
-        console.warn('Error fetching game modes for Tournaments page:', error);
-      }
-    );
-
-    return () => unsubModes();
-  }, []);
-
-  useEffect(() => {
-    const q = selectedGameId
-      ? query(collection(db, 'matches'), where('gameId', '==', selectedGameId), orderBy('createdAt', 'desc'))
-      : query(collection(db, 'matches'), orderBy('createdAt', 'desc'));
-
-    const unsubscribe = onSnapshot(q, (snapshot) => {
-      const data = snapshot.docs.map(doc => ({
-        id: doc.id,
-        ...doc.data()
-      })) as Tournament[];
-      setTournaments(data);
-      setLoading(false);
-    }, (error) => {
-      if (error.message.includes('index')) {
-        onSnapshot(collection(db, 'matches'), (snap) => {
-          setTournaments(snap.docs.map(d => ({ id: d.id, ...d.data() }) as Tournament));
-          setLoading(false);
-        }, (err) => handleFirestoreError(err, OperationType.LIST, 'matches'));
-      } else {
-        handleFirestoreError(error, OperationType.LIST, 'matches');
-        setLoading(false);
-      }
-    });
-
-    return () => unsubscribe();
-  }, [selectedGameId]);
 
   if (loading) {
     return (

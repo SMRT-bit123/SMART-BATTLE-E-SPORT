@@ -37,7 +37,8 @@ import {
   Swords,
   Clock
 } from 'lucide-react';
-import { getAllAvailableGameModes, getGameModeTitle, matchBelongsToMode } from '../utils/modeUtils';
+import { findDynamicMode, getCanonicalModeDocId, getGameModeTitle, matchBelongsToMode } from '../utils/modeUtils';
+import { useAppData } from '../context/AppDataContext';
 
 interface AdminUserDetailProps {
   onPageChange: (page: Page, id?: string) => void;
@@ -54,14 +55,26 @@ export default function AdminUserDetail({ onPageChange }: AdminUserDetailProps) 
   const [amount, setAmount] = useState('');
   const [reason, setReason] = useState('');
 
+  // Dynamic Home Screen Game Modes
+  const { gameModes, activeGameModes } = useAppData();
+
   // Host Management State (Game Mode Based)
   const [hostAssignment, setHostAssignment] = useState<HostAssignment | null>(null);
   const [availableMatches, setAvailableMatches] = useState<Tournament[]>([]);
   const [isAssignModalOpen, setIsAssignModalOpen] = useState(false);
   const [isRemoveConfirmOpen, setIsRemoveConfirmOpen] = useState(false);
-  const [selectedModeId, setSelectedModeId] = useState('cs_headshot');
+  const [selectedModeDocId, setSelectedModeDocId] = useState('');
   const [isHostActionLoading, setIsHostActionLoading] = useState(false);
   const [hostFeedback, setHostFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
+
+  useEffect(() => {
+    if (isAssignModalOpen && activeGameModes.length > 0) {
+      const stillValid = activeGameModes.some((m) => getCanonicalModeDocId(m) === selectedModeDocId);
+      if (!stillValid) {
+        setSelectedModeDocId(getCanonicalModeDocId(activeGameModes[0]));
+      }
+    }
+  }, [isAssignModalOpen, activeGameModes, selectedModeDocId]);
 
   useEffect(() => {
     if (!userId) return;
@@ -163,13 +176,24 @@ export default function AdminUserDetail({ onPageChange }: AdminUserDetailProps) 
     }
   };
 
-  // Host Action: Make Host (Game Mode Based)
+  // Host Action: Make Host (Game Mode Based — uses dynamic Home Screen modes)
   const handleAssignHost = async () => {
-    if (!userId || !selectedModeId || isHostActionLoading) return;
+    if (!userId || !selectedModeDocId || isHostActionLoading) return;
+
+    const chosenMode = activeGameModes.find((m) => getCanonicalModeDocId(m) === selectedModeDocId);
+    if (!chosenMode) {
+      setHostFeedback({
+        type: 'error',
+        message: 'Selected game mode is no longer active. Please pick an active Home Screen mode.'
+      });
+      return;
+    }
 
     setIsHostActionLoading(true);
     setHostFeedback(null);
-    const modeTitle = getGameModeTitle(selectedModeId);
+    const modeTitle = chosenMode.title;
+    const modeId = chosenMode.id;
+    const modeDocId = getCanonicalModeDocId(chosenMode);
 
     try {
       const token = await auth.currentUser?.getIdToken();
@@ -181,8 +205,10 @@ export default function AdminUserDetail({ onPageChange }: AdminUserDetailProps) 
         },
         body: JSON.stringify({
           hostUserId: userId,
-          modeId: selectedModeId,
-          modeTitle
+          modeId,
+          modeDocId,
+          modeTitle,
+          gameId: chosenMode.gameId || 'freefire'
         })
       });
 
@@ -443,7 +469,11 @@ export default function AdminUserDetail({ onPageChange }: AdminUserDetailProps) 
                 <div className="flex justify-between items-center text-xs">
                   <span className="text-neutral-400">Assigned Mode:</span>
                   <span className="font-black text-emerald-400 italic">
-                    {hostAssignment.modeTitle || hostAssignment.modeId || hostAssignment.matchTitle || 'Active Mode'}
+                    {getGameModeTitle(
+                      hostAssignment.modeId,
+                      gameModes,
+                      hostAssignment.modeTitle || hostAssignment.matchTitle
+                    )}
                   </span>
                 </div>
                 <div className="flex justify-between items-center text-xs font-mono">
@@ -674,38 +704,50 @@ export default function AdminUserDetail({ onPageChange }: AdminUserDetailProps) 
               <div className="space-y-4 mb-6">
                 <div>
                   <label className="block text-[10px] font-black uppercase tracking-widest text-neutral-400 mb-2">
-                    Select Canonical Game Mode
+                    Select Active Home Screen Mode
                   </label>
-                  <select
-                    value={selectedModeId}
-                    onChange={(e) => setSelectedModeId(e.target.value)}
-                    className="w-full bg-neutral-950 border border-neutral-800 rounded-2xl px-4 py-3.5 text-xs text-white font-medium focus:outline-none focus:border-emerald-500"
-                  >
-                    {getAllAvailableGameModes().map((m) => (
-                      <option key={m.id} value={m.id} className="bg-neutral-900 text-white">
-                        {m.title} ({m.category} • ID: {m.id})
-                      </option>
-                    ))}
-                  </select>
+                  {activeGameModes.length === 0 ? (
+                    <div className="p-4 bg-red-500/10 border border-red-500/20 rounded-2xl text-xs text-red-300">
+                      No active game modes are currently configured on the Home Screen. Add or activate a mode in Admin → Game Modes first.
+                    </div>
+                  ) : (
+                    <select
+                      value={selectedModeDocId}
+                      onChange={(e) => setSelectedModeDocId(e.target.value)}
+                      className="w-full bg-neutral-950 border border-neutral-800 rounded-2xl px-4 py-3.5 text-xs text-white font-medium focus:outline-none focus:border-emerald-500"
+                    >
+                      {activeGameModes.map((m) => {
+                        const docId = getCanonicalModeDocId(m);
+                        return (
+                          <option key={docId} value={docId} className="bg-neutral-900 text-white">
+                            {m.title} ({m.category || m.subtitle} • ID: {m.id})
+                          </option>
+                        );
+                      })}
+                    </select>
+                  )}
                 </div>
 
                 {/* Selected Mode Details Preview */}
                 {(() => {
-                  const sel = getAllAvailableGameModes().find(m => m.id === selectedModeId);
-                  const matchingCount = availableMatches.filter(m => matchBelongsToMode(m, selectedModeId, sel?.title)).length;
+                  const sel = findDynamicMode(activeGameModes, undefined, selectedModeDocId);
+                  if (!sel) return null;
+                  const matchingCount = availableMatches.filter(m =>
+                    matchBelongsToMode(m, sel.id, sel.title, sel.category)
+                  ).length;
                   return (
                     <div className="bg-neutral-950/80 border border-neutral-800 rounded-2xl p-4 text-xs space-y-2">
                       <div className="flex justify-between items-center">
                         <span className="text-neutral-500">Selected Mode:</span>
-                        <span className="text-emerald-400 font-black italic">{sel?.title || selectedModeId}</span>
+                        <span className="text-emerald-400 font-black italic">{sel.title}</span>
                       </div>
                       <div className="flex justify-between items-center">
                         <span className="text-neutral-500">Category:</span>
-                        <span className="text-white uppercase font-black text-[10px]">{sel?.category || 'Custom'}</span>
+                        <span className="text-white uppercase font-black text-[10px]">{sel.category || sel.subtitle || 'Custom'}</span>
                       </div>
                       <div className="flex justify-between items-center font-mono text-[11px]">
                         <span className="text-neutral-500">Mode ID:</span>
-                        <span className="text-neutral-300">{selectedModeId}</span>
+                        <span className="text-neutral-300">{sel.id}</span>
                       </div>
                       <div className="flex justify-between items-center">
                         <span className="text-neutral-500">Active Matches in Mode:</span>
@@ -714,7 +756,7 @@ export default function AdminUserDetail({ onPageChange }: AdminUserDetailProps) 
                         </span>
                       </div>
                       <p className="text-[10px] text-neutral-400 pt-1 border-t border-neutral-800/80">
-                        Host will be authorized to update room details and submit scorecards for all matches in this mode.
+                        Host will be authorized to update room details and submit scorecards for all eligible matches in this active mode.
                       </p>
                     </div>
                   );
@@ -733,7 +775,7 @@ export default function AdminUserDetail({ onPageChange }: AdminUserDetailProps) 
                 <button
                   type="button"
                   onClick={handleAssignHost}
-                  disabled={isHostActionLoading}
+                  disabled={isHostActionLoading || !selectedModeDocId || activeGameModes.length === 0}
                   className="flex-1 py-3.5 bg-emerald-500 hover:bg-emerald-400 text-black text-xs font-black uppercase tracking-wider rounded-2xl shadow-lg shadow-emerald-500/20 active:scale-95 transition-all flex items-center justify-center gap-2 disabled:opacity-50"
                 >
                   {isHostActionLoading ? (

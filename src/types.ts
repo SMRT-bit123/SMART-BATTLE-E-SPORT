@@ -101,6 +101,19 @@ export interface Transaction {
   createdAt: any;
 }
 
+export interface GameMode {
+  id: string;
+  docId?: string;
+  gameId: string;
+  title: string;
+  subtitle?: string;
+  image: string;
+  category?: string;
+  order: number;
+  isActive?: boolean;
+  updatedAt?: any;
+}
+
 export interface User {
   id?: string;
   username: string;
@@ -109,11 +122,14 @@ export interface User {
   wallet: Wallet;
   isKycVerified: boolean;
   isBanned?: boolean;
+  banReason?: string;
   isAdmin?: boolean;
   isHost?: boolean;
   hostId?: string;
   hostModeId?: string;
+  hostModeDocId?: string;
   hostModeTitle?: string;
+  hostMatchId?: string;
   hostCategories?: string[];
   stats: UserStats;
   gameIGNs?: Record<string, string>;
@@ -158,6 +174,7 @@ export interface HostAssignment {
   hostEmail: string;
   hostName: string;
   modeId: string;
+  modeDocId?: string;
   modeTitle: string;
   gameId?: string;
   matchId?: string;
@@ -168,6 +185,7 @@ export interface HostAssignment {
   assignedAt: any;
   assignmentStatus: 'active' | 'removed';
   status?: 'active' | 'inactive';
+  revocationReason?: string;
   removedAt?: any;
   removedByAdminId?: string;
   removedByAdminEmail?: string;

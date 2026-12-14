@@ -1,26 +1,20 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useMemo } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { 
-  Plus, Edit2, Trash2, Save, X, Search, ChevronRight, 
-  Image as ImageIcon, Loader2, Gamepad2, ArrowLeft, Upload, 
-  Sparkles, Check, RefreshCw
+  Plus, Edit2, Trash2, Save, X, Search, 
+  Loader2, Gamepad2, ArrowLeft, Upload, 
+  Sparkles, Check, Power
 } from 'lucide-react';
-import { db, handleFirestoreError, OperationType } from '../lib/firebase';
-import { collection, query, getDocs, setDoc, doc, deleteDoc, onSnapshot, orderBy, writeBatch } from 'firebase/firestore';
-import { Page } from '../types';
+import { auth, db, handleFirestoreError, OperationType } from '../lib/firebase';
+import { setDoc, doc, deleteDoc, writeBatch, serverTimestamp, updateDoc } from 'firebase/firestore';
+import { Page, GameMode } from '../types';
 import { GAMES } from '../constants';
 import SafeImage from '../components/SafeImage';
 import { uploadOriginalImage } from '../utils/imageCompressor';
+import { useAppData } from '../context/AppDataContext';
+import { getCanonicalModeDocId } from '../utils/modeUtils';
 
-export interface GameMode {
-  id: string;
-  gameId: string;
-  title: string;
-  subtitle: string;
-  image: string;
-  category: string;
-  order: number;
-}
+export type { GameMode };
 
 interface AdminModesProps {
   onPageChange: (page: Page) => void;
@@ -63,16 +57,16 @@ const PRESET_COVERS = [
 ];
 
 const DEFAULT_PRESET_MODES: GameMode[] = [
-  { id: 'br_solo', gameId: 'freefire', title: 'BR SOLO', subtitle: 'Battle Royale', category: 'Battle Royale', image: '/images/regenerated_image_1791735926796.jpg', order: 1 },
-  { id: 'br_duo', gameId: 'freefire', title: 'BR DUO', subtitle: 'Battle Royale', category: 'Battle Royale', image: '/images/regenerated_image_1791755547255.png', order: 2 },
-  { id: 'br_squad', gameId: 'freefire', title: 'BR SQUAD', subtitle: 'Battle Royale', category: 'Battle Royale', image: '/images/regenerated_image_1791755551692.png', order: 3 },
-  { id: 'free_match', gameId: 'freefire', title: 'FREE MATCH', subtitle: 'Free Entry', category: 'Free Match', image: '/images/regenerated_image_1791756013539.png', order: 4 },
-  { id: 'cs_headshot', gameId: 'freefire', title: 'CS HEADSHOT', subtitle: 'Only Headshot', category: 'CS Headshot', image: '/images/regenerated_image_1791756005244.png', order: 5 },
-  { id: 'cs_solo', gameId: 'freefire', title: 'CS SOLO', subtitle: 'Clash Squad', category: 'Clash Squad', image: '/images/regenerated_image_1791755559649.png', order: 6 },
-  { id: 'cs_duo', gameId: 'freefire', title: 'CS DUO', subtitle: 'Clash Squad', category: 'Clash Squad', image: '/images/regenerated_image_1791755563719.png', order: 7 },
-  { id: 'lone_wolf_solo', gameId: 'freefire', title: 'LONE WOLF SOLO', subtitle: 'Lone Wolf', category: 'Lone Wolf', image: '/images/regenerated_image_1791735947152.jpg', order: 8 },
-  { id: 'lone_wolf_duo', gameId: 'freefire', title: 'LONE WOLF DUO', subtitle: 'Lone Wolf', category: 'Lone Wolf', image: '/images/regenerated_image_1791735950149.jpg', order: 9 },
-  { id: 'custom_room', gameId: 'freefire', title: 'CUSTOM ROOM', subtitle: 'Special Tournament', category: 'Custom Room', image: 'https://images.unsplash.com/photo-1550745165-9bc0b252726f?q=80&w=1200&auto=format&fit=crop', order: 10 },
+  { id: 'br_solo', gameId: 'freefire', title: 'BR SOLO', subtitle: 'Battle Royale', category: 'Battle Royale', image: '/images/regenerated_image_1791735926796.jpg', order: 1, isActive: true },
+  { id: 'br_duo', gameId: 'freefire', title: 'BR DUO', subtitle: 'Battle Royale', category: 'Battle Royale', image: '/images/regenerated_image_1791755547255.png', order: 2, isActive: true },
+  { id: 'br_squad', gameId: 'freefire', title: 'BR SQUAD', subtitle: 'Battle Royale', category: 'Battle Royale', image: '/images/regenerated_image_1791755551692.png', order: 3, isActive: true },
+  { id: 'free_match', gameId: 'freefire', title: 'FREE MATCH', subtitle: 'Free Entry', category: 'Free Match', image: '/images/regenerated_image_1791756013539.png', order: 4, isActive: true },
+  { id: 'cs_headshot', gameId: 'freefire', title: 'CS HEADSHOT', subtitle: 'Only Headshot', category: 'CS Headshot', image: '/images/regenerated_image_1791756005244.png', order: 5, isActive: true },
+  { id: 'cs_solo', gameId: 'freefire', title: 'CS SOLO', subtitle: 'Clash Squad', category: 'Clash Squad', image: '/images/regenerated_image_1791755559649.png', order: 6, isActive: true },
+  { id: 'cs_duo', gameId: 'freefire', title: 'CS DUO', subtitle: 'Clash Squad', category: 'Clash Squad', image: '/images/regenerated_image_1791755563719.png', order: 7, isActive: true },
+  { id: 'lone_wolf_solo', gameId: 'freefire', title: 'LONE WOLF SOLO', subtitle: 'Lone Wolf', category: 'Lone Wolf', image: '/images/regenerated_image_1791735947152.jpg', order: 8, isActive: true },
+  { id: 'lone_wolf_duo', gameId: 'freefire', title: 'LONE WOLF DUO', subtitle: 'Lone Wolf', category: 'Lone Wolf', image: '/images/regenerated_image_1791735950149.jpg', order: 9, isActive: true },
+  { id: 'custom_room', gameId: 'freefire', title: 'CUSTOM ROOM', subtitle: 'Special Tournament', category: 'Custom Room', image: 'https://images.unsplash.com/photo-1550745165-9bc0b252726f?q=80&w=1200&auto=format&fit=crop', order: 10, isActive: true },
 ];
 
 const SUGGESTED_TITLES = [
@@ -89,18 +83,58 @@ const SUGGESTED_SUBTITLES = [
 ];
 
 export default function AdminModes({ onPageChange }: AdminModesProps) {
+  const { gameModes, modesLoaded } = useAppData();
   const [selectedGameId, setSelectedGameId] = useState<string>(GAMES[0].id);
-  const [modes, setModes] = useState<GameMode[]>([]);
-  const [loading, setLoading] = useState(true);
   const [editingMode, setEditingMode] = useState<Partial<GameMode> | null>(null);
   const [modeToDelete, setModeToDelete] = useState<GameMode | null>(null);
   const [isSaving, setIsSaving] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
+  const [togglingModeDocId, setTogglingModeDocId] = useState<string | null>(null);
   const [isUploading, setIsUploading] = useState(false);
   const [isSeeding, setIsSeeding] = useState(false);
-  const [uploadProgress, setUploadProgress] = useState(0);
+  const [, setUploadProgress] = useState(0);
   const [searchTerm, setSearchTerm] = useState('');
   const fileInputRef = React.useRef<HTMLInputElement>(null);
+
+  const modes = useMemo(
+    () => gameModes.filter((m) => (m.gameId || 'freefire') === selectedGameId),
+    [gameModes, selectedGameId]
+  );
+  const loading = !modesLoaded && modes.length === 0;
+
+  // Revoke any active host permissions on the backend when a mode is deactivated or deleted
+  const revokeHostsForMode = async (
+    mode: { id: string; docId?: string; gameId?: string; title?: string },
+    reason: 'mode_deactivated' | 'mode_deleted'
+  ): Promise<number> => {
+    try {
+      const token = await auth.currentUser?.getIdToken();
+      if (!token) return 0;
+      const res = await fetch('/api/admin/modes/revoke-hosts', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          modeId: mode.id,
+          modeDocId: getCanonicalModeDocId({ id: mode.id, docId: mode.docId, gameId: mode.gameId || selectedGameId }),
+          gameId: mode.gameId || selectedGameId,
+          modeTitle: mode.title,
+          reason,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        console.warn('[AdminModes] Host revocation response warning:', data);
+        return 0;
+      }
+      return Number(data.revokedCount || 0);
+    } catch (err) {
+      console.error('[AdminModes] Failed to revoke hosts for mode:', err);
+      return 0;
+    }
+  };
 
   // Mode Image Upload (100% Original Quality, No Compression)
   const handleImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -122,22 +156,42 @@ export default function AdminModes({ onPageChange }: AdminModesProps) {
     }
   };
 
-  useEffect(() => {
-    setLoading(true);
-    const q = query(collection(db, 'gameModes'), orderBy('order', 'asc'));
-    
-    const unsubscribe = onSnapshot(q, (snapshot) => {
-      const allModes = snapshot.docs.map(docSnap => ({ ...docSnap.data() } as GameMode));
-      const filtered = allModes.filter(m => m.gameId === selectedGameId);
-      setModes(filtered);
-      setLoading(false);
-    }, (error) => {
-      handleFirestoreError(error, OperationType.LIST, 'gameModes');
-      setLoading(false);
-    });
+  // Toggle Mode Active / Inactive (Deactivating revokes active hosts; reactivating does NOT auto-restore them)
+  const handleToggleModeActive = async (mode: GameMode) => {
+    const docId = getCanonicalModeDocId(mode);
+    const currentlyActive = mode.isActive !== false;
+    const nextActive = !currentlyActive;
 
-    return () => unsubscribe();
-  }, [selectedGameId]);
+    if (!nextActive) {
+      const confirmed = confirm(
+        `Deactivate "${mode.title}"?\n\n` +
+        `• It will be hidden from the Home Screen and Make Host selection.\n` +
+        `• Any active hosts assigned to this mode will be automatically revoked.\n` +
+        `• Historical matches, results, and audit logs will be preserved.`
+      );
+      if (!confirmed) return;
+    }
+
+    setTogglingModeDocId(docId);
+    try {
+      await updateDoc(doc(db, 'gameModes', docId), {
+        isActive: nextActive,
+        updatedAt: serverTimestamp(),
+      });
+
+      if (!nextActive) {
+        const revokedCount = await revokeHostsForMode(mode, 'mode_deactivated');
+        if (revokedCount > 0) {
+          alert(`Mode "${mode.title}" deactivated. ${revokedCount} active host assignment(s) were revoked.`);
+        }
+      }
+    } catch (err) {
+      console.error('Error toggling mode status:', err);
+      handleFirestoreError(err, OperationType.UPDATE, `gameModes/${docId}`);
+    } finally {
+      setTogglingModeDocId(null);
+    }
+  };
 
   // Quick Seed Default Modes for this Game
   const handleSeedDefaults = async () => {
@@ -154,7 +208,9 @@ export default function AdminModes({ onPageChange }: AdminModesProps) {
         batch.set(ref, {
           ...mode,
           gameId: selectedGameId,
-          order: i + 1
+          order: i + 1,
+          isActive: true,
+          updatedAt: serverTimestamp(),
         }, { merge: true });
       });
       await batch.commit();
@@ -223,7 +279,11 @@ export default function AdminModes({ onPageChange }: AdminModesProps) {
 
     setIsSaving(true);
     try {
-      const modeId = `${selectedGameId}_${rawId}`;
+      const targetDocId = editingMode.docId || `${selectedGameId}_${rawId}`;
+      const existingMode = modes.find((m) => getCanonicalModeDocId(m) === targetDocId);
+      const wasActive = existingMode ? existingMode.isActive !== false : true;
+      const nextActive = editingMode.isActive !== false;
+
       let defaultImage = editingMode.image && editingMode.image.trim() !== ''
         ? editingMode.image.trim()
         : PRESET_COVERS[0].url;
@@ -236,17 +296,31 @@ export default function AdminModes({ onPageChange }: AdminModesProps) {
         }
       }
 
-      const modeData: GameMode = {
+      const modeData = {
         id: rawId,
         gameId: selectedGameId,
         title: editingMode.title.trim(),
         subtitle: (editingMode.subtitle || 'Battleground').trim(),
         category: (editingMode.category || editingMode.subtitle || 'Arena').trim(),
         image: defaultImage,
-        order: Number(editingMode.order) || modes.length + 1
+        order: Number(editingMode.order) || modes.length + 1,
+        isActive: nextActive,
+        updatedAt: serverTimestamp(),
       };
 
-      await setDoc(doc(db, 'gameModes', modeId), modeData, { merge: true });
+      await setDoc(doc(db, 'gameModes', targetDocId), modeData, { merge: true });
+
+      // If admin deactivated an active mode inside the modal, revoke its hosts on backend
+      if (wasActive && !nextActive) {
+        const revokedCount = await revokeHostsForMode(
+          { id: rawId, docId: targetDocId, gameId: selectedGameId, title: modeData.title },
+          'mode_deactivated'
+        );
+        if (revokedCount > 0) {
+          alert(`Mode "${modeData.title}" deactivated. ${revokedCount} active host assignment(s) were revoked.`);
+        }
+      }
+
       setEditingMode(null);
     } catch (error) {
       console.error("Error saving mode:", error);
@@ -261,8 +335,13 @@ export default function AdminModes({ onPageChange }: AdminModesProps) {
     
     setIsDeleting(true);
     try {
-      await deleteDoc(doc(db, 'gameModes', `${selectedGameId}_${modeToDelete.id}`));
+      const targetDocId = getCanonicalModeDocId(modeToDelete);
+      await deleteDoc(doc(db, 'gameModes', targetDocId));
+      const revokedCount = await revokeHostsForMode(modeToDelete, 'mode_deleted');
       setModeToDelete(null);
+      if (revokedCount > 0) {
+        alert(`Mode "${modeToDelete.title}" deleted. ${revokedCount} active host assignment(s) were automatically revoked.`);
+      }
     } catch (error) {
       handleFirestoreError(error, OperationType.DELETE, 'gameModes');
     } finally {
@@ -341,7 +420,8 @@ export default function AdminModes({ onPageChange }: AdminModesProps) {
               subtitle: 'Battle Royale', 
               image: PRESET_COVERS[0].url, 
               category: 'Battle Royale', 
-              order: modes.length + 1 
+              order: modes.length + 1,
+              isActive: true,
             })}
             className="flex items-center gap-1.5 bg-purple-600 text-white px-4 py-2.5 rounded-xl text-[10px] font-black uppercase tracking-widest hover:bg-purple-700 transition-all shadow-lg active:scale-95 shrink-0"
           >
@@ -369,12 +449,20 @@ export default function AdminModes({ onPageChange }: AdminModesProps) {
               </button>
             </div>
           ) : (
-            filteredModes.map((mode, index) => (
+            filteredModes.map((mode, index) => {
+              const docId = getCanonicalModeDocId(mode);
+              const isModeActive = mode.isActive !== false;
+              const isToggling = togglingModeDocId === docId;
+              return (
               <div 
-                key={mode.id}
-                className="bg-neutral-900 border border-white/5 rounded-2xl p-3.5 flex items-center justify-between group shadow-lg hover:border-purple-500/30 transition-all"
+                key={docId}
+                className={`bg-neutral-900 border rounded-2xl p-3.5 flex items-center justify-between group shadow-lg transition-all ${
+                  isModeActive
+                    ? 'border-white/5 hover:border-purple-500/30'
+                    : 'border-amber-500/25 opacity-75'
+                }`}
               >
-                <div className="flex items-center gap-3.5">
+                <div className="flex items-center gap-3.5 min-w-0">
                   <div className="w-12 h-12 rounded-xl overflow-hidden border border-white/10 shadow-md bg-black shrink-0 relative">
                     <SafeImage 
                       src={mode.image || PRESET_COVERS[0].url} 
@@ -386,9 +474,18 @@ export default function AdminModes({ onPageChange }: AdminModesProps) {
                     </div>
                   </div>
                   <div className="overflow-hidden">
-                    <h4 className="text-xs font-black italic uppercase tracking-tight text-white truncate">{mode.title}</h4>
+                    <div className="flex items-center gap-1.5">
+                      <h4 className="text-xs font-black italic uppercase tracking-tight text-white truncate">{mode.title}</h4>
+                      <span className={`px-1.5 py-0.5 rounded text-[7px] font-black uppercase tracking-wider shrink-0 ${
+                        isModeActive
+                          ? 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/30'
+                          : 'bg-amber-500/15 text-amber-400 border border-amber-500/30'
+                      }`}>
+                        {isModeActive ? 'Active' : 'Inactive'}
+                      </span>
+                    </div>
                     <p className="text-[9px] font-bold text-neutral-400 uppercase tracking-wider truncate">{mode.subtitle || 'Battleground'}</p>
-                    <div className="flex items-center gap-1.5 mt-1">
+                    <div className="flex items-center gap-1.5 mt-1 flex-wrap">
                       <span className="px-2 py-0.5 bg-neutral-800 rounded text-[7px] font-black text-neutral-400 uppercase tracking-widest">
                         ID: {mode.id}
                       </span>
@@ -402,6 +499,18 @@ export default function AdminModes({ onPageChange }: AdminModesProps) {
                 </div>
 
                 <div className="flex gap-1.5 shrink-0 ml-2">
+                  <button
+                    onClick={() => handleToggleModeActive(mode)}
+                    disabled={isToggling}
+                    className={`p-2.5 rounded-xl transition-all active:scale-90 disabled:opacity-50 ${
+                      isModeActive
+                        ? 'bg-emerald-500/10 text-emerald-400 hover:bg-amber-500/20 hover:text-amber-300'
+                        : 'bg-amber-500/15 text-amber-400 hover:bg-emerald-500/20 hover:text-emerald-300'
+                    }`}
+                    title={isModeActive ? 'Deactivate Mode (Hides from Home & revokes hosts)' : 'Activate Mode on Home Screen'}
+                  >
+                    {isToggling ? <Loader2 size={14} className="animate-spin" /> : <Power size={14} />}
+                  </button>
                   <button 
                     onClick={() => setEditingMode({ ...mode })}
                     className="p-2.5 bg-neutral-800 text-neutral-300 rounded-xl hover:bg-purple-600 hover:text-white transition-all active:scale-90"
@@ -418,7 +527,8 @@ export default function AdminModes({ onPageChange }: AdminModesProps) {
                   </button>
                 </div>
               </div>
-            ))
+              );
+            })
           )}
         </div>
       </section>
@@ -537,17 +647,36 @@ export default function AdminModes({ onPageChange }: AdminModesProps) {
                   </div>
                 </div>
 
-                {/* 4. Display Order */}
-                <div>
-                  <label className="text-[9px] font-black text-neutral-400 uppercase tracking-widest mb-1.5 block">
-                    Display Order (Sorting)
-                  </label>
-                  <input 
-                    type="number"
-                    value={editingMode.order || 1}
-                    onChange={(e) => setEditingMode({ ...editingMode, order: parseInt(e.target.value) || 1 })}
-                    className="w-full bg-black border border-white/10 rounded-xl px-4 py-2.5 text-xs font-bold focus:outline-none focus:border-purple-500 text-white transition-all"
-                  />
+                {/* 4. Display Order & Active Status */}
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="text-[9px] font-black text-neutral-400 uppercase tracking-widest mb-1.5 block">
+                      Display Order
+                    </label>
+                    <input 
+                      type="number"
+                      value={editingMode.order || 1}
+                      onChange={(e) => setEditingMode({ ...editingMode, order: parseInt(e.target.value) || 1 })}
+                      className="w-full bg-black border border-white/10 rounded-xl px-4 py-2.5 text-xs font-bold focus:outline-none focus:border-purple-500 text-white transition-all"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-[9px] font-black text-neutral-400 uppercase tracking-widest mb-1.5 block">
+                      Home Visibility
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => setEditingMode({ ...editingMode, isActive: editingMode.isActive === false })}
+                      className={`w-full py-2.5 px-3 rounded-xl border text-[10px] font-black uppercase tracking-wider flex items-center justify-center gap-1.5 transition-all ${
+                        editingMode.isActive !== false
+                          ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-400'
+                          : 'bg-amber-500/15 border-amber-500/40 text-amber-400'
+                      }`}
+                    >
+                      <Power size={12} />
+                      <span>{editingMode.isActive !== false ? 'Active' : 'Inactive'}</span>
+                    </button>
+                  </div>
                 </div>
 
                 {/* 5. Cover Image Selector (Presets + URL + Upload) */}
@@ -648,7 +777,7 @@ export default function AdminModes({ onPageChange }: AdminModesProps) {
               </h3>
               
               <p className="text-xs text-neutral-400 font-medium mb-6 leading-relaxed">
-                Are you sure you want to delete <span className="text-white font-bold">{modeToDelete.title}</span>?
+                Are you sure you want to delete <span className="text-white font-bold">{modeToDelete.title}</span>? It will be removed from the Home Screen and Make Host selection, and any active hosts assigned to this mode will be revoked. Historical matches, results, and audit logs will be preserved.
               </p>
 
               <div className="grid grid-cols-2 gap-3">

@@ -1,10 +1,10 @@
 import React, { useState, useEffect } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { Trophy, Star, Plus, X, Loader2 } from 'lucide-react';
-import { Page, User, Tournament, Banner } from '../types';
-import { db, handleFirestoreError, OperationType } from '../lib/firebase';
-import { collection, onSnapshot, query, orderBy, where } from 'firebase/firestore';
+import { Page, User, Tournament } from '../types';
+import { db } from '../lib/firebase';
 import { useModalBackHandler } from '../hooks/useModalBackHandler';
+import { useAppData } from '../context/AppDataContext';
 
 import HomeHeader from '../components/HomeHeader';
 import AnnouncementBar from '../components/AnnouncementBar';
@@ -37,12 +37,9 @@ export default function Home({ user, onPageChange, joinedMatchIds }: HomeProps) 
   });
   useModalBackHandler(isNotificationsOpen, () => setIsNotificationsOpen(false));
   
+  const { matches, heroBanners } = useAppData();
   const [matchResults, setMatchResults] = useState<any>(null);
   const [loadingResults, setLoadingResults] = useState(false);
-  const [matches, setMatches] = useState<Tournament[]>([]);
-  const [loadingMatches, setLoadingMatches] = useState(true);
-  const [banners, setBanners] = useState<Banner[]>([]);
-  const [heroBanners, setHeroBanners] = useState<Banner[]>([]);
   const [showIdPass, setShowIdPass] = useState<{ isOpen: boolean; roomId?: string; roomPass?: string }>({ isOpen: false });
 
   useModalBackHandler(showIdPass.isOpen, () => setShowIdPass({ isOpen: false }));
@@ -51,39 +48,6 @@ export default function Home({ user, onPageChange, joinedMatchIds }: HomeProps) 
     if (!text) return;
     navigator.clipboard.writeText(text);
   };
-
-  useEffect(() => {
-    // Realtime matches subscription
-    const q = query(collection(db, 'matches'), orderBy('matchNumber', 'desc'));
-    const unsubMatches = onSnapshot(
-      q,
-      (snapshot) => {
-        setMatches(snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() } as Tournament)));
-        setLoadingMatches(false);
-      },
-      (err) => {
-        console.error('Error fetching matches for home:', err);
-        handleFirestoreError(err, OperationType.LIST, 'matches');
-        setLoadingMatches(false);
-      }
-    );
-
-    // Realtime active banners
-    const unsubBanners = onSnapshot(
-      query(collection(db, 'banners'), where('isActive', '!=', false), orderBy('order', 'asc')),
-      (snapshot) => {
-        const fetchedBanners = snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() } as Banner));
-        setBanners(fetchedBanners);
-        setHeroBanners(fetchedBanners.filter((b) => b.type === 'main' || b.type === 'offer'));
-      },
-      (err) => handleFirestoreError(err, OperationType.LIST, 'banners')
-    );
-
-    return () => {
-      unsubMatches();
-      unsubBanners();
-    };
-  }, []);
 
   useEffect(() => {
     if (selectedResultsMatch) {
