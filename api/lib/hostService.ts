@@ -782,12 +782,65 @@ export async function handleGetHostAssignment(req: any, res: any) {
 
     const allMatchDocs = await fsListCollection("matches", authUser.rawToken, 300);
     const activeStatuses = new Set(["upcoming", "ongoing", "active", "room_ready", "live"]);
+    const parseMatchMsIST = (m: any): number => {
+      if (typeof m?.scheduledTimestamp === "number" && Number.isFinite(m.scheduledTimestamp) && m.scheduledTimestamp > 0) {
+        return m.scheduledTimestamp;
+      }
+      const rawCandidates = [m?.startTime, m?.time];
+      for (const candidate of rawCandidates) {
+        if (!candidate) continue;
+        if (candidate instanceof Date && !isNaN(candidate.getTime())) return candidate.getTime();
+        if (typeof candidate === "object") {
+          if (typeof candidate.toDate === "function") {
+            const d = candidate.toDate();
+            if (d instanceof Date && !isNaN(d.getTime())) return d.getTime();
+          }
+          const secs =
+            typeof candidate.seconds === "number"
+              ? candidate.seconds
+              : typeof candidate._seconds === "number"
+              ? candidate._seconds
+              : null;
+          if (secs !== null) {
+            const nanos =
+              typeof candidate.nanoseconds === "number"
+                ? candidate.nanoseconds
+                : typeof candidate._nanoseconds === "number"
+                ? candidate._nanoseconds
+                : 0;
+            return secs * 1000 + Math.floor(nanos / 1_000_000);
+          }
+        }
+        if (typeof candidate === "number" && Number.isFinite(candidate) && candidate > 0) return candidate;
+        if (typeof candidate === "string") {
+          const s = candidate.trim();
+          if (!s) continue;
+          if (/(?:Z|[+-]\d{2}:?\d{2})$/i.test(s)) {
+            const p = Date.parse(s);
+            if (!isNaN(p)) return p;
+          }
+          const isoLocal = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})[T\s](\d{1,2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?$/);
+          if (isoLocal) {
+            const [, y, mo, da, h, mi, se] = isoLocal;
+            return Date.UTC(Number(y), Number(mo) - 1, Number(da), Number(h), Number(mi), se ? Number(se) : 0) - 330 * 60 * 1000;
+          }
+        }
+      }
+      return Number.POSITIVE_INFINITY;
+    };
+
     const eligibleMatches = allMatchDocs
       .map((m) => ({ id: m.id, ...m.data }))
       .filter((m: any) => {
         const st = String(m.status || "upcoming").toLowerCase();
         if (st === "completed" || !activeStatuses.has(st)) return false;
         return matchBelongsToMode(m, liveMode.id, liveMode.title, liveMode.category);
+      })
+      .sort((a: any, b: any) => {
+        const ta = parseMatchMsIST(a);
+        const tb = parseMatchMsIST(b);
+        if (ta !== tb) return ta - tb;
+        return (Number(a.matchNumber) || 0) - (Number(b.matchNumber) || 0);
       });
 
     return sendJson(res, 200, {

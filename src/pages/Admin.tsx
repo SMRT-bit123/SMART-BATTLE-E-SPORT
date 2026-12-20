@@ -12,7 +12,7 @@ import {
 } from 'lucide-react';
 import { Page, User, Tournament, Banner, PaymentGateway, HostAssignment, GameMode } from '../types';
 import { db, auth, storage, handleFirestoreError, OperationType } from '../lib/firebase';
-import { formatMatchTime } from '../utils/dateUtils';
+import { formatMatchTime, sortMatchesByScheduledTime } from '../utils/dateUtils';
 import { filterActiveHomeModes, findDynamicMode, getCanonicalModeDocId, getGameModeTitle, matchBelongsToMode } from '../utils/modeUtils';
 import SafeImage from '../components/SafeImage';
 import { uploadOriginalImage } from '../utils/imageCompressor';
@@ -1806,8 +1806,8 @@ export default function AdminPage({ onPageChange }: AdminPageProps) {
               </div>
 
               <div className="space-y-4">
-                {matches
-                  .filter(m => {
+                {(() => {
+                  const filtered = matches.filter(m => {
                     const matchText = (m.displayId || '') + ' ' + (m.title || '') + ' ' + (m.section || '') + ' ' + (m.map || '');
                     const matchesSearch = matchText.toLowerCase().includes(searchTerm.toLowerCase());
                     if (!matchesSearch) return false;
@@ -1825,8 +1825,18 @@ export default function AdminPage({ onPageChange }: AdminPageProps) {
                       return m.status === 'completed';
                     }
                     return true;
-                  })
-                  .map((m) => {
+                  });
+                  const sorted: Tournament[] =
+                    matchStatusFilter === 'completed'
+                      ? sortMatchesByScheduledTime<Tournament>(filtered, 'desc')
+                      : matchStatusFilter === 'all'
+                      ? [
+                          ...sortMatchesByScheduledTime<Tournament>(filtered.filter(m => m.status !== 'completed'), 'asc'),
+                          ...sortMatchesByScheduledTime<Tournament>(filtered.filter(m => m.status === 'completed'), 'desc'),
+                        ]
+                      : sortMatchesByScheduledTime<Tournament>(filtered, 'asc');
+                  return sorted;
+                })().map((m) => {
                     const hasRoomCreds = Boolean(m.roomId && m.roomPassword);
                     return (
                       <div key={m.id} className="p-5 bg-neutral-900 border border-neutral-800 rounded-3xl relative overflow-hidden group shadow-lg">
@@ -1894,7 +1904,7 @@ export default function AdminPage({ onPageChange }: AdminPageProps) {
                         <div className="flex gap-4 mb-4">
                           <div className="flex items-center gap-1.5 text-neutral-400">
                             <Clock size={12} className="text-neutral-500" />
-                            <span className="text-[9px] font-black uppercase tracking-widest">{formatMatchTime(m.time)}</span>
+                            <span className="text-[9px] font-black uppercase tracking-widest">{formatMatchTime(m)}</span>
                           </div>
                           <div className="flex items-center gap-1.5 text-neutral-400">
                             <MapIcon size={12} className="text-neutral-500" />

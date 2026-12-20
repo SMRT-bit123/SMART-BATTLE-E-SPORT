@@ -24,6 +24,7 @@ import { Page, User, Tournament, HostAssignment, MatchResultSubmission, MatchPar
 import { auth, db } from '../lib/firebase';
 import { doc, onSnapshot } from 'firebase/firestore';
 import { safeApiRequest } from '../utils/apiClient';
+import { formatMatchScheduleIST, formatMatchTime, sortMatchesByScheduledTime } from '../utils/dateUtils';
 
 interface HostDashboardProps {
   user: User;
@@ -100,7 +101,10 @@ export default function HostDashboard({ user, onPageChange }: HostDashboardProps
       if (result.ok && result.data?.success && result.data.hasActiveAssignment && result.data.assignment) {
         setRevokedNotice(null);
         setAssignment(result.data.assignment);
-        const matches: Tournament[] = result.data.matches || (result.data.match ? [result.data.match] : []);
+        const matches: Tournament[] = sortMatchesByScheduledTime(
+          result.data.matches || (result.data.match ? [result.data.match] : []),
+          'asc'
+        );
         setModeMatches(matches);
 
         // Keep currently selected match if still valid, otherwise select first match
@@ -443,7 +447,7 @@ export default function HostDashboard({ user, onPageChange }: HostDashboardProps
                       </div>
                       <h4 className="text-xs font-black italic text-white truncate max-w-[170px]">{m.title}</h4>
                       <p className="text-[10px] text-neutral-400 flex items-center gap-1 mt-0.5">
-                        <Clock size={10} className="text-emerald-400" /> {m.time}
+                        <Clock size={10} className="text-emerald-400" /> {formatMatchTime(m)}
                       </p>
                     </button>
                   );
@@ -462,7 +466,7 @@ export default function HostDashboard({ user, onPageChange }: HostDashboardProps
                     <h2 className="text-lg font-black italic text-white mt-0.5">{matchData.title}</h2>
                     <p className="text-xs text-neutral-400 flex items-center gap-1.5 mt-1 font-medium">
                       <Clock size={13} className="text-emerald-400" />
-                      {matchData.time}
+                      {formatMatchScheduleIST(matchData)} IST
                     </p>
                   </div>
                   <span className={`px-2.5 py-1 rounded-full text-[10px] font-black uppercase tracking-wider border ${

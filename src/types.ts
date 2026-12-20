@@ -49,6 +49,9 @@ export interface Tournament {
   section: string; // battle royale / clash squad / lone wolf / custom
   map: string;
   time: string;
+  scheduledTimestamp?: number;
+  startTime?: any;
+  timezone?: string;
   roomId?: string;
   roomPassword?: string;
   roomReleaseTime?: string;

@@ -7,6 +7,7 @@ import { db } from '../lib/firebase';
 import RulesModal from '../components/RulesModal';
 import SafeImage from '../components/SafeImage';
 import { useAppData } from '../context/AppDataContext';
+import { formatTournamentScheduleIST, sortMatchesByScheduledTime } from '../utils/dateUtils';
 
 interface TournamentListProps {
   onPageChange: (page: Page, id?: string) => void;
@@ -28,28 +29,7 @@ function GoldenCoinIcon({ size = 16 }: { size?: number }) {
   );
 }
 
-// Format tournament date/time string to "Time : DD/MM/YYYY at hh:mm A"
-function formatTournamentSchedule(timeStr?: string) {
-  if (!timeStr) return 'Time : 21/08/2026 at 08:00 AM';
-  try {
-    const d = new Date(timeStr);
-    if (isNaN(d.getTime())) {
-      return `Time : ${timeStr}`;
-    }
-    const day = d.getDate().toString().padStart(2, '0');
-    const month = (d.getMonth() + 1).toString().padStart(2, '0');
-    const year = d.getFullYear();
-    let hours = d.getHours();
-    const minutes = d.getMinutes().toString().padStart(2, '0');
-    const ampm = hours >= 12 ? 'PM' : 'AM';
-    hours = hours % 12;
-    hours = hours ? hours : 12;
-    const strHours = hours.toString().padStart(2, '0');
-    return `Time : ${day}/${month}/${year} at ${strHours}:${minutes} ${ampm}`;
-  } catch {
-    return `Time : ${timeStr}`;
-  }
-}
+// Match schedule formatting is centralized in src/utils/dateUtils.ts (strictly IST / Asia/Kolkata)
 
 // Default Fallback Esports artwork based on Section/Mode (Instant local assets)
 function getDefaultEsportsImage(section?: string, mode?: string) {
@@ -212,7 +192,8 @@ export default function Tournaments({ onPageChange, joinedMatchIds }: Tournament
     return 'BR FULL MAP CONTESTS';
   };
 
-  const filteredMatches = useMemo(() => tournaments.filter(m => {
+  const filteredMatches = useMemo(() => {
+    const matched = tournaments.filter(m => {
     const status = m.status || 'upcoming';
     // Treat legacy 'active' and host 'room_ready' as visible in 'upcoming' tab
     const matchesStatus =
@@ -322,7 +303,12 @@ export default function Tournaments({ onPageChange, joinedMatchIds }: Tournament
     }
 
     return true;
-  }), [tournaments, activeTab, selectedModeId, gameModes]);
+    });
+    return sortMatchesByScheduledTime(
+      matched,
+      activeTab === 'completed' ? 'desc' : 'asc'
+    );
+  }, [tournaments, activeTab, selectedModeId, gameModes]);
 
   useEffect(() => {
     if (selectedResultsMatch) {
@@ -561,7 +547,7 @@ export default function Tournaments({ onPageChange, joinedMatchIds }: Tournament
 
                   {/* Time Row */}
                   <p className="text-[11.5px] sm:text-xs font-semibold text-neutral-600 mt-1 mb-3.5">
-                    {formatTournamentSchedule(t.time)}
+                    {formatTournamentScheduleIST(t)}
                   </p>
 
                   {/* 3-Column Top Information Row: PRIZE POOL | PER KILL | ENTRY FEE */}

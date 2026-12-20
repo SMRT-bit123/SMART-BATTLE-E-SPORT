@@ -22,6 +22,7 @@ import { Page, Tournament, User } from '../types';
 import { db, auth, handleFirestoreError, OperationType } from '../lib/firebase';
 import { doc, onSnapshot, getDoc } from 'firebase/firestore';
 import SafeImage from '../components/SafeImage';
+import { formatMatchScheduleIST } from '../utils/dateUtils';
 
 interface MatchDetailsProps {
   user: User | null;
@@ -43,28 +44,7 @@ function GoldenCoinIcon({ size = 16 }: { size?: number }) {
   );
 }
 
-// Format tournament date/time string to "DD/MM/YYYY at hh:mm A"
-function formatMatchSchedule(timeStr?: string) {
-  if (!timeStr) return '21/08/2026 at 08:40 AM';
-  try {
-    const d = new Date(timeStr);
-    if (isNaN(d.getTime())) {
-      return timeStr;
-    }
-    const day = d.getDate().toString().padStart(2, '0');
-    const month = (d.getMonth() + 1).toString().padStart(2, '0');
-    const year = d.getFullYear();
-    let hours = d.getHours();
-    const minutes = d.getMinutes().toString().padStart(2, '0');
-    const ampm = hours >= 12 ? 'PM' : 'AM';
-    hours = hours % 12;
-    hours = hours ? hours : 12;
-    const strHours = hours.toString().padStart(2, '0');
-    return `${day}/${month}/${year} at ${strHours}:${minutes} ${ampm}`;
-  } catch {
-    return timeStr;
-  }
-}
+// Match schedule formatting is centralized in src/utils/dateUtils.ts (strictly IST / Asia/Kolkata)
 
 // Default Fallback Esports artwork based on Section/Mode (Instant local assets)
 function getDefaultEsportsImage(section?: string, mode?: string) {
@@ -229,7 +209,7 @@ export default function MatchDetails({ user, onPageChange, joinedMatchIds }: Mat
   const isPaid = (matchData.entryFee || 0) > 0;
   const matchTypeStr = isPaid ? 'Paid' : 'Free';
   const entryFeeStr = isPaid ? matchData.entryFee : 'FREE';
-  const scheduleFormatted = formatMatchSchedule(matchData.time);
+  const scheduleFormatted = formatMatchScheduleIST(matchData);
 
   // Prize Pool calculations
   const calculateTotalPrizePool = (): number => {

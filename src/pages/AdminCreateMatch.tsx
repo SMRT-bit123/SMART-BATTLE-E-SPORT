@@ -8,9 +8,10 @@ import {
 } from 'lucide-react';
 import { Page, Tournament } from '../types';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
-import { collection, doc, getDoc, getDocs, serverTimestamp, runTransaction, query, orderBy } from 'firebase/firestore';
+import { collection, doc, getDoc, getDocs, serverTimestamp, runTransaction, query, orderBy, Timestamp } from 'firebase/firestore';
 import { GameMode } from './AdminModes';
 import { uploadOriginalImage } from '../utils/imageCompressor';
+import { buildISTMatchTimePayload, formatMatchScheduleIST, toISTDateTimeInputValue } from '../utils/dateUtils';
 
 interface AdminCreateMatchProps {
   onPageChange: (page: Page) => void;
@@ -148,7 +149,7 @@ export default function AdminCreateMatch({ onPageChange }: AdminCreateMatchProps
               prizePool: data.prizePool || 0,
               maxPlayers: data.maxPlayers || 48,
               totalSlots: data.totalSlots || 48,
-              time: data.time || '',
+              time: toISTDateTimeInputValue(data),
               map: data.map || 'Bermuda',
               mode: data.mode || 'Solo',
               section: data.section || 'Battle Royale',
@@ -312,6 +313,12 @@ export default function AdminCreateMatch({ onPageChange }: AdminCreateMatchProps
       return;
     }
 
+    const timePayload = buildISTMatchTimePayload(matchForm.time);
+    if (!timePayload) {
+      alert('Please enter a valid match date and time (IST).');
+      return;
+    }
+
     setIsProcessing(true);
     try {
       let finalImage = matchForm.image ? matchForm.image.trim() : '';
@@ -345,7 +352,10 @@ export default function AdminCreateMatch({ onPageChange }: AdminCreateMatchProps
           entryFee: Number(matchForm.entryFee),
           maxPlayers: Number(matchForm.totalSlots || 0),
           totalSlots: Number(matchForm.totalSlots || 0),
-          time: matchForm.time,
+          time: timePayload.time,
+          scheduledTimestamp: timePayload.scheduledTimestamp,
+          startTime: Timestamp.fromMillis(timePayload.scheduledTimestamp),
+          timezone: timePayload.timezone,
           map: matchForm.map,
           mode: matchForm.mode,
           section: matchForm.section,
@@ -685,7 +695,7 @@ export default function AdminCreateMatch({ onPageChange }: AdminCreateMatchProps
           {/* Schedule Time & Total Slots */}
           <div className="grid grid-cols-2 gap-3">
             <div className="space-y-1.5">
-              <label className="text-[10px] font-black uppercase tracking-widest text-neutral-400 ml-1">Schedule Time *</label>
+              <label className="text-[10px] font-black uppercase tracking-widest text-neutral-400 ml-1">Schedule Time (IST) *</label>
               <input 
                 type="datetime-local"
                 required
@@ -693,6 +703,11 @@ export default function AdminCreateMatch({ onPageChange }: AdminCreateMatchProps
                 onChange={(e) => setMatchForm({...matchForm, time: e.target.value})}
                 className="w-full h-12 bg-neutral-900 border border-neutral-800 rounded-xl px-3 text-xs font-bold outline-none focus:border-purple-500 transition-all text-white"
               />
+              {matchForm.time && (
+                <p className="text-[9px] font-bold text-emerald-400 ml-1">
+                  IST: {formatMatchScheduleIST(matchForm.time)}
+                </p>
+              )}
             </div>
 
             <div className="space-y-1.5">

@@ -39,6 +39,7 @@ import {
 } from 'lucide-react';
 import { findDynamicMode, getCanonicalModeDocId, getGameModeTitle, matchBelongsToMode } from '../utils/modeUtils';
 import { safeApiRequest } from '../utils/apiClient';
+import { formatMatchScheduleIST } from '../utils/dateUtils';
 import { useAppData } from '../context/AppDataContext';
 
 interface AdminUserDetailProps {
@@ -562,7 +563,7 @@ export default function AdminUserDetail({ onPageChange }: AdminUserDetailProps) 
               <div>
                 <p className="text-[10px] font-black text-primary uppercase italic mb-1">{match.section}</p>
                 <h4 className="text-sm font-black text-white italic">{match.title}</h4>
-                <p className="text-[10px] text-neutral-500">{match.time}</p>
+                <p className="text-[10px] text-neutral-500">{formatMatchScheduleIST(match)}</p>
               </div>
               <div className="text-right">
                 <p className="text-xs font-black text-white italic">₹{match.entryFee}</p>
